@@ -4,6 +4,12 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.1-7] - 2026-12-03
+
+### Fixed
+- `0010-nouveau-nak-SM20-lower-al2p-to-iadd-on-Fermi.patch`:
+  - Lower `nir_intrinsic_al2p_nv` to `b.iadd(offset, addr, 0)` on `SM20`/`SM21` (`self.sm.sm() < 30`) in `nak/from_nir.rs` because Fermi lacks Kepler's `AL2P` (`SM20Unit::Tex, 0x3`) instruction (`ILLEGAL_INSTR_ENCODING` MP trap). Fixes all 3 `dEQP-VK.pipeline.monolithic.vertex_input.max_attributes.query_max_attributes.*` failures (`8,574/13,296` passed, `0` failed).
+
 ## [1:26.3.1-6] - 2026-12-03
 
 ### Added
