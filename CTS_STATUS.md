@@ -52,6 +52,15 @@
 | `dEQP-VK.subgroups.vote.*` | 343 | 0 | 462 | 805 | — |
 | `dEQP-VK.subgroups.quad.*` | 1,320 | 0 | 2,095 | 3,415 | — |
 | `dEQP-VK.subgroups.shuffle.*` | 3,696 | 0 | 5,866 | 9,562 | — |
+| `dEQP-VK.ubo.*` | 8,944 | 0 | 4,296 | 13,240 | — |
+| `dEQP-VK.ssbo.layout.single_basic_type.std140.*` | 303 | 0 | 0 | 303 | — |
+| `dEQP-VK.texture.filtering.2d.formats.*` | 74 | 0 | 166 | 240 | — |
+| `dEQP-VK.tessellation.geometry_interaction.*` | 18 | 0 | 0 | 18 | — |
+| `dEQP-VK.fragment_operations.early_fragment.*` | 27 | 0 | 27 | 54 | — |
+| `dEQP-VK.memory.mapping.*` | 4,466 | 0 | 0 | 4,466 | — |
+| `dEQP-VK.pipeline.monolithic.depth.format.d32*` | 1,401 | 0 | 3 | 1,404 | — |
+| `dEQP-VK.pipeline.monolithic.blend.format.r8g8b8a8_unorm.*` | 100 | 0 | 0 | 100 | — |
+| `dEQP-VK.pipeline.monolithic.blend.format.r16g16b16a16_sfloat.*` | 100 | 0 | 0 | 100 | — |
 
 ---
 
@@ -66,6 +75,12 @@
 | `dEQP-VK.draw.renderpass.indexed_draw.*` | 186 | 1 | 16 | 203 | `update_index_buffer_before_draw_16` fails in full suite (`254/256` pixels black), passes `5/5` solo. |
 | `dEQP-VK.draw.renderpass.indirect_draw.indexed_data_from_compute.*` | 6 | 3 | 12 | 21 | **⚠️ Known GPU hang risk without guard.** `indirect_draw.*` & `indirect_draw_first_instance.*` pass; `indirect_draw_instanced.first_instance.*` passes solo but drops Draw 2 (`5776/13225` px) and hits `VK_ERROR_DEVICE_LOST` on `triangle_strip` in multi-test runs. `INVALIDATE_SHADER_CACHES(.flush_data)`, `FB_FLUSH`, and `MEM_OP_B(L2_FLUSH_DIRTY)` did not resolve it. |
 | `dEQP-VK.subgroups.clustered.*` / `arithmetic.*` | — | — | — | — | 64-bit shaders have very long compile times due to `build_sm20_shuffle_scalar()` expanding each 64-bit shuffle into 64 `nir_ballot` ops (`nak_nir.c:1580-1609`). |
+| `dEQP-VK.api.info.vulkan1p2_limits_validation.*` | 12 | 2 | 7 | 21 | Vulkan 1.2 mandates `EXT_descriptor_indexing` update-after-bind limits `>= 500,000` (bindless Kepler+); Fermi has hardware-bound `TIC`/`SU` (`32`/`8`), so Vulkan 1.1 is the conformant ceiling. |
+| `dEQP-VK.dynamic_state.*` | 36 | 2 | 27 | 65 | `compute_transfer.multi.compute.{after,before}` fail / `DeviceLost` after `cb_state.*` in the same `VkDevice` (pass `96/124`, `0` failed when `compute_transfer.*` runs alone). |
+| `dEQP-VK.query_pool.*` | 54 | 1 | 0 | 55 | `copy_reset_results_conservative_size_32_wait_query_with_availability_draw_triangles` hits `DeviceLost` after 54 tests (passes `1/1` standalone). |
+| `dEQP-VK.synchronization.op.single_queue.binary_semaphore.*` | 104 | 2 | 2 | 108 | `write_clear_attachments_read_image_fragment.image_128_r32_uint` / `r16_uint` fail / `DeviceLost` after 104 tests (pass `6/6` standalone). |
+| `dEQP-VK.pipeline.monolithic.timestamp.*` | 32 | 1 | 0 | 33 | `basic_compute_tests.all_commands_stage_out_of_render_pass` hits `DeviceLost` after 32 graphics tests (passes `1/1` standalone). |
+| `dEQP-VK.pipeline.monolithic.vertex_input.*` | 8,571 | 3 | 4,722 | 13,296 | Only `max_attributes.query_max_attributes.{binding_one_to_many.{interleaved,sequential},binding_one_to_one.interleaved}` fail (`Image mismatch`). |
 
 ---
 

@@ -9,3 +9,5 @@ testing/vk_smoke
 testing/d3d11_smoke.exe
 testing/wineprefix/
 *.log
+shadercache.bin
+testing/*.dxvk-cache
