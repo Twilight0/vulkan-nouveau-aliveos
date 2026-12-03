@@ -15,7 +15,11 @@ SPV_HEADERS = \
 	shaders/indexed_ubo.vert.spv.h \
 	shaders/indexed_ubo.frag.spv.h \
 	shaders/frag_depth.vert.spv.h \
-	shaders/frag_depth.frag.spv.h
+	shaders/frag_depth.frag.spv.h \
+	shaders/instanced_div.vert.spv.h \
+	shaders/instanced_div.frag.spv.h \
+	shaders/sampler_lod.vert.spv.h \
+	shaders/sampler_lod.frag.spv.h
 
 all: vk_smoke
 
@@ -37,4 +41,9 @@ d3d11_smoke.exe: d3d11_smoke.c
 clean:
 	rm -f vk_smoke d3d11_smoke.exe shaders/*.spv.h
 
-.PHONY: all clean
+# Run against the in-tree build (NOT the system-installed driver, which may be stale)
+NVK_ICD ?= $(abspath ../src/mesa-26.3.1/build-nvk/src/nouveau/vulkan/nouveau_devenv_icd.x86_64.json)
+check: vk_smoke
+	VK_DRIVER_FILES=$(NVK_ICD) ./vk_smoke
+
+.PHONY: all clean check

@@ -4,6 +4,23 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.1-6] - 2026-12-03
+
+### Added
+- `0006-nouveau-nvk-nak-Fermi-compute-3D-CB0-indirect-dispat.patch`:
+  - Fermi compute (`0x90c0`) support, 3D `CB0` restoration after compute dispatches (`fermi_cb0_dirty`), `NVK_MME_LAUNCH_GRID_INDIRECT` indirect dispatch macro, and `SM20` lowering fixes.
+- `0007-nouveau-nvk-nak-Fermi-conformance-fixes-storage-image.patch`:
+  - Fermi Vulkan 1.0/1.1 conformance fixes, storage image (`fermi_su`) & `array_stride_256B` scaling, 256B texel buffer alignment, `SM20` `image_load`/subgroup fixes, and feature gating for unsupported Kepler+ capabilities.
+- `0008-nouveau-nvk-nak-Fermi-3D-storage-image-z-tiling.patch`:
+  - Software 3D z-tiling for Fermi 3D storage images and atomics (`dEQP-VK.image.load_store.with_format.3d.*` 39/78 passed, 0 failed; `dEQP-VK.image.atomic_operations.add.*` 64/782 passed, 0 failed).
+- `0009-nouveau-nvk-enable-Fermi-by-default-without-opt-in-e.patch`:
+  - Expose Fermi (`GF106M` / `FERMI_A`+) by default without requiring `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1` while preserving the non-conformant driver warning.
+- Added [CTS_STATUS.md](CTS_STATUS.md) and [GAMES.md](GAMES.md).
+
+### Testing
+- Expanded `testing/vk_smoke.c` to 17 tests (including `instanced_divisor`, `instanced_divisor_u32`, `sampler_lod_cts`, `zink_shader_object`) and updated `testing/Makefile` `check` target (`17/17` passing without `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1`).
+- Verified DXVK 1.10.3 (`testing/d3d11_smoke.exe`) under Wine (`PASS` without `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1`).
+
 ## [1:26.3.1-5] - 2026-11-25
 
 ### Fixed
