@@ -81,4 +81,9 @@ Target hardware: NVIDIA GeForce GT 555M (`GF106M`, `NVC3`, Fermi `SM21`, `FERMI_
     2. `draw.renderpass.indirect_draw.indexed_data_from_compute.indirect_draw_instanced.*` (`indirect_draw.*` and `indirect_draw_first_instance.*` pass; `indirect_draw_instanced.*` fails on 2nd draw in multi-test runs + `DeviceLost` on `triangle_strip`; `INVALIDATE_SHADER_CACHES(.flush_data)`, `FB_FLUSH`, and `MEM_OP_B(L2_FLUSH_DIRTY)` did not resolve it).
     3. `3d` storage images (`image.load_store.with_format.3d.*` 39 failed, `image.atomic_operations.add.3d.*` 8 failed — needs 3D z-tile coordinate retiling in software like Gallium `nv50_ir_lowering_nvc0.cpp`).
     4. `subgroups.clustered.*` / `arithmetic.*` 64-bit compile time (`build_sm20_shuffle_scalar` ballot expansion).
-- [ ] **Performance Tuning (`SM20` `NAK`):** Profile Fermi workloads (Dolphin, DXVK 1.10.3) and tune `SM20` instruction scheduling / dual-issue / shader cache throughput.
+- [ ] **Eliminate Multi-Pass GPU Starvation (`HW Busy 54%` vs `95%` on `nvc0`)**
+  - *1080p `GF106M` (`0f`, `Zink/NVK` vs `nvc0`) benchmark signal:* While draw-call-heavy `ideas` is **2.0x faster** on `Zink/NVK` (`649` vs `326 FPS`) and `terrain` reaches **88%** (`53` vs `60 FPS`), multi-pass scenes starve the GPU (`shadow`: `332` vs `1,033 FPS`; `effect2d`: `404` vs `941 FPS`; overall `HW Busy: 54%`).
+  - Audit and remove overly conservative `WAIT_FOR_IDLE` / full L2 & texture cache flushes between render passes and subpass barriers.
+  - Deduplicate and cache bound-descriptor (`TIC` / `TSC` / constbuf) uploads per draw/render pass to cut CPU submission stalls.
+- [ ] **Performance Tuning (`SM20`/`SM21` `NAK`):**
+  - Profile Fermi workloads (`glmark2` `shading`: `768` vs `1,402 FPS`, `texture`: `693` vs `1,142 FPS`, Dolphin, DXVK 1.10.3) and tune `SM20`/`SM21` instruction scheduling, latency hiding, dual-issue pairing, and uniform/texture load lowering.
