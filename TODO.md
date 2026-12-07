@@ -87,3 +87,179 @@ Target hardware: NVIDIA GeForce GT 555M (`GF106M`, `NVC3`, Fermi `SM21`, `FERMI_
   - Deduplicate and cache bound-descriptor (`TIC` / `TSC` / constbuf) uploads per draw/render pass to cut CPU submission stalls.
 - [ ] **Performance Tuning (`SM20`/`SM21` `NAK`):**
   - Profile Fermi workloads (`glmark2` `shading`: `768` vs `1,402 FPS`, `texture`: `693` vs `1,142 FPS`, Dolphin, DXVK 1.10.3) and tune `SM20`/`SM21` instruction scheduling, latency hiding, dual-issue pairing, and uniform/texture load lowering.
+
+---
+
+## 3. External Investigation Report — Compute Dispatch Starvation (2026-12-07)
+
+> **Origin:** an outside agent profiling `nvk-fermi` as the backend for a Vulkan
+> image-upscaling workload (`realesrgan-ncnn-vulkan`, ncnn Vulkan backend).
+> **Status:** hypotheses only. Nothing here has been patched, built, or CTS-tested.
+> Treat the numbers as a reproduction target, not as proof of cause.
+> **Overlaps:** Milestone 4 item *"Eliminate Multi-Pass GPU Starvation"* — this is
+> the same failure mode measured on a compute-only workload.
+
+### 3.1 Measurement Setup
+
+- Hardware: `GF106M` / `NVC3` / `SM21`, `vulkan-nouveau-aliveos` `1:26.3.1-6`
+  (NVK `GF106`, driver `Mesa 26.3.1-aliveos.7`, `NVK` per `vulkaninfo`).
+- Kernel: `nouveau` in-tree, no `nvidia` module loaded.
+- Workload: `realesrgan-ncnn-vulkan` 20220424 (ncnn Vulkan), 220×220 → 880×880.
+- Comparison baseline: the same app's CPU ONNX path (`onnxruntime` 1.29 CPU EP),
+  same input, same output resolution.
+- `HW busy%` sampled from `/sys/class/drm/card0/device/gpu_busy_percent`
+  during a run.
+
+### 3.2 Observed Results
+
+| Backend | Model | Wall time |
+|---|---|---|
+| **GPU** | `realesr-animevideov3-x4` (light, 1.2 MB) | **1.9 – 7.0 s** |
+| CPU | `2x_SPAN` (2 passes) | 14.0 s |
+| CPU | `2x_NomosUni_Compact` (2 passes) | 16.2 s |
+| **GPU** | `realesrgan-x4plus` (heavy, 64 MB) | **58 – 73 s** |
+
+`HW busy` during GPU runs: **32 %, 35 %, 37 %** — the GPU is idle two-thirds of
+the time while the CPU submits work.
+
+**Variance is the most suspicious signal.** Identical input, identical model,
+identical invocation, back-to-back:
+
+- `realesrgan-x4plus`: `103 s` (first run, cold shader cache) → `14.2 s` → `14.4 s`
+  → then later `58.8 s`, `57.7 s`, `59.5 s`, `66 s`, `73 s`.
+- `-t` tile size made no difference: `t=0` 59.5 s, `t=256` 58.8 s, `t=128` 57.7 s,
+  `t=64` 95.1 s.
+
+The absence of any tile-size effect argues **against** VRAM thrashing / GTT
+spill and **for** a fixed per-submission overhead. The 14 s runs prove the
+hardware is capable of ~4× the observed throughput, so something degrades or
+is configured differently between runs.
+
+### 3.3 Primary Suspect — Unconditional Per-Dispatch Drains in `0007`
+
+`0007-nouveau-nvk-nak-Fermi-conformance-fixes-storage-image.patch` changed
+`nvk_cmd_dispatch.c` so that **every** compute dispatch pays:
+
+```c
+-   P_IMMD(p, NV90C0, INVALIDATE_SHADER_CACHES_NO_WFI, { ... });
++   P_IMMD(p, NV90C0, WAIT_FOR_IDLE, 0);
++   P_IMMD(p, NV90C0, INVALIDATE_CONSTANT_BUFFER_CACHE, THRU_L2_TRUE);
++   P_IMMD(p, NV90C0, INVALIDATE_SHADER_CACHES, {
+        .instruction = INSTRUCTION_TRUE,
+-       .global_data = GLOBAL_DATA_TRUE,
++       .data = DATA_TRUE,
+        .uniform = UNIFORM_TRUE,
+        .constant = CONSTANT_TRUE,
++       .flush_data = FLUSH_DATA_TRUE,
+    });
+```
+
+and added a graphics-queue drain above the cbuf upload loop:
+
+```c
++   if (nvk_cmd_buffer_queue_flags(cmd) & VK_QUEUE_GRAPHICS_BIT)
++      P_IMMD(p, NV9097, WAIT_FOR_IDLE, 0);
+```
+
+Four distinct costs per dispatch:
+
+1. `WAIT_FOR_IDLE` — full pipeline drain; no overlap between consecutive
+   dispatches is possible.
+2. `INVALIDATE_CONSTANT_BUFFER_CACHE, THRU_L2_TRUE` — flushes through L2 to memory.
+3. `flush_data = FLUSH_DATA_TRUE` — the expensive variant; the removed
+   `_NO_WFI` opcode exists specifically to avoid it.
+4. The graphics-queue `NV9097 WAIT_FOR_IDLE` fires even for pure-compute
+   workloads that never touch 3D `CB0`.
+
+**Why this matters for this workload:** a 4× ncnn upscale is on the order of
+500–1500 small dispatches per image (one per layer per tile). If a drain + L2
+flush costs ~5 ms on a 1.1 GHz GF106, 1000 dispatches ≈ 5 s of pure stall. That
+is the correct order of magnitude to explain 58 s on GPU versus 16 s on CPU.
+This estimate is **not** verified — it needs the benchmark in §3.5.
+
+### 3.4 Secondary Suspects (unverified)
+
+- **Descriptor re-emission.** `nvk_cmd_buffer_emit_bound_tex()` re-uploads
+  `TIC`/`TSC` state per draw/dispatch with no dedupe. ncnn binds a small,
+  stable set of descriptors across hundreds of dispatches. Already listed as
+  item 2 of the Milestone 4 starvation task.
+- **Shader cache behaviour.** The user shader cache is 892 MB
+  (`~/.cache/mesa_shader_cache`). The 14 s → 58 s degradation happened without
+  any input change; cache eviction or a failed cache lookup forcing NAK
+  recompilation of `realesrgan-x4plus`'s large kernels is a candidate.
+  **Test:** `MESA_SHADER_CACHE_DISABLE=1` and
+  `MESA_SHADER_CACHE_MAX_SIZE=...` to see whether the fast/slow bimodality
+  tracks cache state.
+- **VRAM.** 3 GB total; the heavy model plus tiles may push allocation pressure.
+  The flat tile-size curve argues against this, but it is not excluded —
+  measure with `/sys/class/drm/card0/device/mem_info_vram_used`.
+
+### 3.5 Proposed Work, In Order
+
+**Step 0 — [x] Build the benchmark first.** Added `testing/bench_compute_dispatch.c` (`buf[i] *= 2u`, `N = 10,000` dispatches in 1 command buffer).
+- Baseline (`1:26.3.1-7`): `20,711 disp/s` (`482.83 ms`, `98.5%` HW busy) no-barrier; `18,982 disp/s` (`526.80 ms`, `99.3%` HW busy) with-barrier.
+- After `0011` (`1:26.3.1-8`): **`44,681 disp/s`** (`223.81 ms`, **2.16x**) no-barrier; **`36,647 disp/s`** (`272.87 ms`, **1.93x**) with-barrier.
+
+**Step 1 — [x] Make the shader-cache invalidate conditional.** (`fermi_last_shader` in `nvk_compute_state` skips redundant `0x90c0` shader/SLM/SMEM/CTA state and `instruction`/`uniform` invalidates when re-dispatching the same shader.)
+
+**Step 2 — [x] Gate the WFI on `fermi_cb0_dirty`.** (`NV9097 WAIT_FOR_IDLE` now only fires when `!cmd->state.gfx.fermi_cb0_dirty`, and `NV90C0` dispatch uses `INVALIDATE_SHADER_CACHES_NO_WFI` instead of unconditional `NV90C0 WAIT_FOR_IDLE`.)
+
+**Step 3 — [x] Re-evaluate `flush_data`.** Dropped unconditional `THRU_L2_TRUE` and per-dispatch `flush_data` in `nvk_cmd_dispatch_fermi_setup()` (relying on `vkCmdPipelineBarrier` in `nvk_cmd_buffer.c`). Validated zero regressions across all `dEQP-VK` suites listed in §3.6.
+
+**Step 4 — [x] Dedupe TIC/TSC and SU uploads** (`fermi_tex` / `fermi_su` per-command-buffer cache in `nvk_cmd_buffer_emit_bound_tex()` / `nvk_cmd_buffer_emit_bound_su()`, covering both `nvk_cmd_draw.c` and `nvk_cmd_dispatch.c`).
+
+**Step 5 — Only then tune `SM20` instruction scheduling.** Latency hiding and
+dual-issue pairing matter only once the queue stops draining between
+dispatches; tuning them first would measure the stall, not the shader.
+
+### 3.6 Regression Risk
+
+Steps 1–3 touch the same code paths that fixed real CTS failures in `0007`.
+Minimum re-validation set before shipping:
+
+- `dEQP-VK.image.load_store.with_format.{2d,2d_array,cube,buffer}.*`
+- `dEQP-VK.image.atomic_operations.add.*`
+- `dEQP-VK.compute.pipeline.basic.*` and `.indirect_dispatch.*`
+- `dEQP-VK.draw.renderpass.indirect_draw.indexed_data_from_compute.*`
+- `testing/vk_smoke` (17/17) and `testing/d3d11_smoke.exe` under DXVK 1.10.3
+
+### 3.7 Reproduction Commands
+
+```bash
+# Obtain the binary (11 MB, models 1-64 MB)
+curl -LO https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-ubuntu.zip
+unzip realesrgan-ncnn-vulkan-20220424-ubuntu.zip
+
+# Heavy model, 220x220 -> 880x880; note the run-to-run variance
+for i in 1 2 3; do
+  /usr/bin/time -f "%e s" ./realesrgan-ncnn-vulkan \
+    -i input.jpg -o out_$i.png -s 4 -m models -n realesrgan-x4plus
+done
+
+# Light model, same input (this one is ~2x faster than the CPU path)
+./realesrgan-ncnn-vulkan -i input.jpg -o light.png -s 4 -m models \
+  -n realesr-animevideov3-x4
+
+# GPU utilisation while it runs
+cat /sys/class/drm/card0/device/gpu_busy_percent
+cat /sys/class/drm/card0/device/mem_info_vram_used
+
+# Separate shader-cache effects from driver overhead
+MESA_SHADER_CACHE_DISABLE=1 ./realesrgan-ncnn-vulkan -i input.jpg -o nocache.png \
+  -s 4 -m models -n realesrgan-x4plus
+```
+
+### 3.8 What This Report Does *Not* Claim
+
+- It does **not** claim the drains are unnecessary for correctness — `0007` added
+  them to fix real failures. The proposal is to make them *conditional*, not to
+  remove them.
+- It does **not** establish that `WAIT_FOR_IDLE` is the dominant cost. The 5 ms
+  figure in §3.3 is arithmetic, not measurement.
+- It does **not** explain the 14 s → 58 s bimodality. That is an open question and
+  is the first thing the §3.5 benchmark plus `MESA_SHADER_CACHE_DISABLE=1` should
+  answer.
+- The `realesrgan-x4plus` slowness may be partly inherent (NVK on Fermi, 3 GB
+  VRAM, non-conformant driver). The light `animevideov3` model already beats the
+  CPU path 2×, so the GPU backend is viable today for small kernels regardless
+  of the outcome here.

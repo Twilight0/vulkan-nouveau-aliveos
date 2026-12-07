@@ -21,7 +21,7 @@ SPV_HEADERS = \
 	shaders/sampler_lod.vert.spv.h \
 	shaders/sampler_lod.frag.spv.h
 
-all: vk_smoke
+all: vk_smoke bench_compute_dispatch
 
 shaders/%.vert.spv.h: shaders/%.vert
 	glslangValidator -V --vn $*_vert_spv -o $@ $<
@@ -34,6 +34,9 @@ shaders/%.comp.spv.h: shaders/%.comp
 
 vk_smoke: vk_smoke.c $(SPV_HEADERS)
 	$(CC) $(CFLAGS) -I. -o $@ $< $(LDFLAGS)
+
+bench_compute_dispatch: bench_compute_dispatch.c shaders/comp_mul2.comp.spv.h
+	$(CC) $(CFLAGS) -I. -pthread -o $@ $< $(LDFLAGS)
 
 d3d11_smoke.exe: d3d11_smoke.c
 	$(MINGW_CC) -O2 -Wall $< -o $@ -ld3d11 -ldxgi -luuid

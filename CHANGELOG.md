@@ -4,6 +4,16 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.1-8] - 2026-12-07
+
+### Performance
+- `0011-nouveau-nvk-conditional-fermi-drains-and-descriptor-cache.patch`:
+  - Eliminated unconditional per-dispatch `NV9097 WAIT_FOR_IDLE`, `NV90C0 WAIT_FOR_IDLE`, `INVALIDATE_CONSTANT_BUFFER_CACHE(THRU_L2_TRUE)`, and `INVALIDATE_SHADER_CACHES(.flush_data=TRUE)` stalls in `nvk_cmd_dispatch_fermi_setup()` (`nvk_cmd_dispatch.c`).
+  - Gated 3D `NV9097 WAIT_FOR_IDLE` on `!cmd->state.gfx.fermi_cb0_dirty` (only on 3D->compute transitions), cached static `0x90c0` shader state (`fermi_last_shader`), and switched per-dispatch cache invalidation to `NV90C0 INVALIDATE_SHADER_CACHES_NO_WFI` (leaving full `WFI` + `FLUSH_DATA` to explicit Vulkan barriers).
+  - Added per-command-buffer `TIC`/`TSC` (`fermi_tex`) and `SU` (`fermi_su`) descriptor caching in `nvk_cmd_buffer_emit_bound_tex()` / `nvk_cmd_buffer_emit_bound_su()` (`nvk_cmd_buffer.h`, `nvk_cmd_buffer.c`, `nvk_cmd_draw.c`, `nvk_cmd_dispatch.c`), deduplicating redundant descriptor emissions across both compute dispatches and 3D draws.
+  - Added `testing/bench_compute_dispatch.c` (`10,000` compute dispatches in 1 command buffer): improved throughput **2.16x** without barriers (`20,711 -> 44,681 disp/s`, `482.8 -> 223.8 ms`) and **1.93x** with `COMPUTE -> COMPUTE` SSBO barriers (`18,982 -> 36,647 disp/s`, `526.8 -> 272.9 ms`).
+  - Verified zero regressions across `testing/vk_smoke`, `testing/d3d11_smoke.exe` (DXVK 1.10.3), `glmark2` (`Zink/NVK`: `ideas 717`, `shadow 872`, `terrain 94 FPS`), and `dEQP-VK` (`compute.pipeline.basic.*` `74/81`, `indirect_dispatch.*` `36/36`, `image.load_store.with_format.{2d,2d_array,cube,3d,buffer}.*`, `image.atomic_operations.add.2d.*` `8/126`, `push_constant.*` `61/65`, `indirect_draw.indexed_data_from_compute.indirect_draw.*` `4/4`, all `0` failed).
+
 ## [1:26.3.1-7] - 2026-12-03
 
 ### Fixed
