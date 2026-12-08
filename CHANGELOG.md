@@ -4,6 +4,13 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.1-10] - 2026-12-08
+
+### Packaging
+- Maintenance `pkgrel` rebuild bump (`1:26.3.1-9` -> `1:26.3.1-10`) synced across GitHub and AUR (`provides` updated to `1:26.3.1-10`).
+
+---
+
 ## [1:26.3.1-9] - 2026-12-08
 
 ### Fixed & Changed
