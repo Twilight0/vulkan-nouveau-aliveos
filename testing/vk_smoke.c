@@ -10,6 +10,10 @@
 #include "shaders/tex.frag.spv.h"
 #include "shaders/comp_ssbo.comp.spv.h"
 #include "shaders/comp_tex_dyn.comp.spv.h"
+#include "shaders/comp_fp16_fetch.comp.spv.h"
+#include "shaders/comp_fp16_fetch_fixed.comp.spv.h"
+#include "shaders/comp_globalid.comp.spv.h"
+#include "shaders/comp_fp16_ssbo.comp.spv.h"
 #include "shaders/comp_img_store.comp.spv.h"
 #include "shaders/comp_img_rw.comp.spv.h"
 #include "shaders/indexed_ubo.vert.spv.h"
@@ -844,6 +848,683 @@ static int test_compute_tex_dyn_txs(struct vk_ctx *ctx)
 
     if (!err)
         printf("PASS compute_tex_dyn_txs (dynamic array + textureSize)\n");
+    return err;
+}
+
+/* Minimal IEEE-754 binary16 encoder, enough for the exact values used here. */
+static float half_to_float(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000) << 16;
+    uint32_t exp = (h >> 10) & 0x1f;
+    uint32_t mant = h & 0x3ff;
+    if (exp == 0) {
+        if (mant == 0) { union { uint32_t u; float f; } v = { sign }; return v.f; }
+        exp = 1;
+        while (!(mant & 0x400)) { mant <<= 1; exp--; }
+        mant &= 0x3ff;
+        exp += 127 - 15;
+    } else if (exp == 31) {
+        exp = 255;
+    } else {
+        exp += 127 - 15;
+    }
+    union { uint32_t u; float f; } v = { sign | (exp << 23) | (mant << 13) };
+    return v.f;
+}
+
+static uint16_t half_bits(float f)
+{
+    union { float f; uint32_t u; } v = { f };
+    uint32_t sign = (v.u >> 16) & 0x8000;
+    int32_t exp = (int32_t)((v.u >> 23) & 0xff) - 127 + 15;
+    uint32_t mant = v.u & 0x7fffff;
+    if (f == 0.0f) return (uint16_t)sign;
+    if (exp <= 0) return (uint16_t)sign;              /* flush tiny to zero */
+    if (exp >= 31) return (uint16_t)(sign | 0x7bff);  /* saturate */
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+
+/* Sample an R16G16B16A16_SFLOAT texture in a compute shader.
+ *
+ * ncnn's Vulkan backend stores weights and blobs as fp16 when the device
+ * advertises fp16 storage (Fermi does: packing=1 storage=1 arithmetic=0),
+ * and the upscaler produces garbage there while every R8G8B8A8 test passes.
+ * This test isolates the fp16 sampled-texture path.
+ */
+static int test_compute_fp16_tex(struct vk_ctx *ctx)
+{
+    const uint32_t W = 4, H = 4;
+
+    /* Every texel gets a unique, exactly-representable half-float in R so a
+     * mismatch identifies the coordinate. G/B/A carry constant sentinels so a
+     * channel swap is also visible. */
+    uint16_t px[16][4];
+    float expect[16][4];
+    for (int k = 0; k < 16; k++) {
+        float r = (float)k * 0.25f;   /* 0 .. 3.75, exact in fp16 */
+        px[k][0] = half_bits(r);
+        px[k][1] = half_bits(1.0f);
+        px[k][2] = half_bits(2.0f);
+        px[k][3] = half_bits(4.0f);
+        expect[k][0] = r;
+        expect[k][1] = 1.0f;
+        expect[k][2] = 2.0f;
+        expect[k][3] = 4.0f;
+    }
+
+    VkDeviceSize tex_sz = W * H * 8;
+    VkBuffer stage;
+    VkDeviceMemory stage_mem;
+    if (create_buffer(ctx, tex_sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &stage, &stage_mem)) return 1;
+    uint8_t *sp;
+    VK_CHECK(vkMapMemory(ctx->dev, stage_mem, 0, tex_sz, 0, (void **)&sp));
+    for (uint32_t k = 0; k < W * H; k++)
+        memcpy(sp + k * 8, px[k], 8);
+    vkUnmapMemory(ctx->dev, stage_mem);
+
+    VkImage img;
+    VkDeviceMemory img_mem;
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .extent = { W, H, 1 },
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = getenv("VK_FP16_TEX_LINEAR")
+                      ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VK_CHECK(vkCreateImage(ctx->dev, &ici, NULL, &img));
+
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(ctx->dev, img, &req);
+    uint32_t mt = find_mem_type(&ctx->mem_props, req.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = mt,
+    };
+    VK_CHECK(vkAllocateMemory(ctx->dev, &mai, NULL, &img_mem));
+    VK_CHECK(vkBindImageMemory(ctx->dev, img, img_mem, 0));
+
+    VkCommandBuffer cmd;
+    if (alloc_cmd(ctx, &cmd)) return 1;
+    VkImageMemoryBarrier b0 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .image = img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b0);
+    VkBufferImageCopy bic = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageExtent = { W, H, 1 },
+    };
+    vkCmdCopyBufferToImage(cmd, stage, img,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    VkImageMemoryBarrier b1 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .image = img,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &b1);
+    if (submit_and_wait(ctx, cmd)) return 1;
+
+    VkImageView view;
+    VkImageViewCreateInfo vci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    VK_CHECK(vkCreateImageView(ctx->dev, &vci, NULL, &view));
+
+    VkSampler sampler;
+    VkSamplerCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST,
+        .minFilter = VK_FILTER_NEAREST,
+    };
+    VK_CHECK(vkCreateSampler(ctx->dev, &sci, NULL, &sampler));
+
+    const VkDeviceSize out_sz = W * H * 4 * sizeof(float);
+    VkBuffer out_buf;
+    VkDeviceMemory out_mem;
+    if (create_buffer(ctx, out_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &out_buf, &out_mem)) return 1;
+
+    VkDescriptorSetLayoutBinding binds[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    };
+    VkDescriptorSetLayout dsl;
+    VkDescriptorSetLayoutCreateInfo dslci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 2, .pBindings = binds,
+    };
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx->dev, &dslci, NULL, &dsl));
+
+    VkDescriptorPoolSize dps[2] = {
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 },
+    };
+    VkDescriptorPool dp;
+    VkDescriptorPoolCreateInfo dpci = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = dps,
+    };
+    VK_CHECK(vkCreateDescriptorPool(ctx->dev, &dpci, NULL, &dp));
+
+    VkDescriptorSet ds;
+    VkDescriptorSetAllocateInfo dsai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl,
+    };
+    VK_CHECK(vkAllocateDescriptorSets(ctx->dev, &dsai, &ds));
+
+    VkDescriptorImageInfo dii = { sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorBufferInfo dbi = { out_buf, 0, out_sz };
+    VkWriteDescriptorSet writes[2] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi },
+    };
+    vkUpdateDescriptorSets(ctx->dev, 2, writes, 0, NULL);
+
+    VkPipelineLayout pl;
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &dsl,
+    };
+    VK_CHECK(vkCreatePipelineLayout(ctx->dev, &plci, NULL, &pl));
+
+    VkShaderModule cs;
+    if (create_shader_module(ctx->dev, comp_fp16_fetch_comp_spv,
+                             sizeof(comp_fp16_fetch_comp_spv), &cs)) return 1;
+
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = cs,
+            .pName = "main",
+        },
+        .layout = pl,
+    };
+    VkPipeline pipe;
+    VK_CHECK(vkCreateComputePipelines(ctx->dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe));
+
+    if (alloc_cmd(ctx, &cmd)) return 1;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+    vkCmdDispatch(cmd, W, H, 1);
+    if (submit_and_wait(ctx, cmd)) return 1;
+
+    float *out_ptr;
+    VK_CHECK(vkMapMemory(ctx->dev, out_mem, 0, out_sz, 0, (void **)&out_ptr));
+    int err = 0;
+    printf("  fp16 texel grid (R channel, expect k*0.25):\n");
+    for (uint32_t y = 0; y < H; y++) {
+        printf("   ");
+        for (uint32_t x = 0; x < W; x++)
+            printf(" %6.2f", out_ptr[(y * W + x) * 4 + 0]);
+        printf("\n");
+    }
+    for (uint32_t k = 0; k < W * H && !err; k++) {
+        for (int c = 0; c < 4; c++) {
+            float got = out_ptr[k * 4 + c];
+            float want = expect[k][c];
+            if (got != want) {
+                fprintf(stderr, "FAIL compute_fp16_tex[%u][%d]: got=%g expected=%g\n",
+                        k, c, got, want);
+                err = 1;
+                break;
+            }
+        }
+    }
+    vkUnmapMemory(ctx->dev, out_mem);
+
+    vkDestroyPipeline(ctx->dev, pipe, NULL);
+    vkDestroyShaderModule(ctx->dev, cs, NULL);
+    vkDestroyPipelineLayout(ctx->dev, pl, NULL);
+    vkDestroyDescriptorPool(ctx->dev, dp, NULL);
+    vkDestroyDescriptorSetLayout(ctx->dev, dsl, NULL);
+    vkDestroyBuffer(ctx->dev, out_buf, NULL);
+    vkFreeMemory(ctx->dev, out_mem, NULL);
+    vkDestroySampler(ctx->dev, sampler, NULL);
+    vkDestroyImageView(ctx->dev, view, NULL);
+    vkDestroyImage(ctx->dev, img, NULL);
+    vkFreeMemory(ctx->dev, img_mem, NULL);
+    vkDestroyBuffer(ctx->dev, stage, NULL);
+    vkFreeMemory(ctx->dev, stage_mem, NULL);
+
+    if (!err)
+        printf("PASS compute_fp16_tex (R16G16B16A16_SFLOAT texelFetch)\n");
+    return err;
+}
+
+/* Same texture as compute_fp16_tex but the shader fetches HARDCODED
+ * coordinates. If this passes while compute_fp16_tex fails, the Y coordinate
+ * derived from gl_GlobalInvocationID is broken; if it also fails, the texture
+ * descriptor (height/stride) is wrong. */
+static int test_compute_fp16_tex_fixed(struct vk_ctx *ctx)
+{
+    const uint32_t W = 4, H = 4;
+    static uint16_t px[16][4];
+    static float expect[16];
+    for (uint32_t k = 0; k < W * H; k++) {
+        float r = (float)k * 0.25f;
+        px[k][0] = half_bits(r);
+        px[k][1] = half_bits(1.0f);
+        px[k][2] = half_bits(2.0f);
+        px[k][3] = half_bits(4.0f);
+        expect[k] = r;
+    }
+
+    VkDeviceSize tex_sz = W * H * 8;
+    VkBuffer stage; VkDeviceMemory stage_mem;
+    if (create_buffer(ctx, tex_sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &stage, &stage_mem)) return 1;
+    uint8_t *sp;
+    VK_CHECK(vkMapMemory(ctx->dev, stage_mem, 0, tex_sz, 0, (void **)&sp));
+    for (uint32_t k = 0; k < W * H; k++) memcpy(sp + k * 8, px[k], 8);
+    vkUnmapMemory(ctx->dev, stage_mem);
+
+    VkImage img; VkDeviceMemory img_mem;
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .extent = { W, H, 1 },
+        .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    VK_CHECK(vkCreateImage(ctx->dev, &ici, NULL, &img));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(ctx->dev, img, &req);
+    uint32_t mt = find_mem_type(&ctx->mem_props, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = mt };
+    VK_CHECK(vkAllocateMemory(ctx->dev, &mai, NULL, &img_mem));
+    VK_CHECK(vkBindImageMemory(ctx->dev, img, img_mem, 0));
+
+    VkCommandBuffer cmd;
+    if (alloc_cmd(ctx, &cmd)) return 1;
+    VkImageMemoryBarrier b0 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .image = img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &b0);
+    VkBufferImageCopy bic = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                              .imageExtent = { W, H, 1 } };
+    vkCmdCopyBufferToImage(cmd, stage, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    VkImageMemoryBarrier b1 = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .image = img, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &b1);
+    if (submit_and_wait(ctx, cmd)) return 1;
+
+    VkImageView view;
+    VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+    VK_CHECK(vkCreateImageView(ctx->dev, &vci, NULL, &view));
+
+    VkSampler sampler;
+    VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST };
+    VK_CHECK(vkCreateSampler(ctx->dev, &sci, NULL, &sampler));
+
+    const VkDeviceSize out_sz = 8 * sizeof(float);
+    VkBuffer out_buf; VkDeviceMemory out_mem;
+    if (create_buffer(ctx, out_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &out_buf, &out_mem)) return 1;
+
+    VkDescriptorSetLayoutBinding binds[2] = {
+        { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    };
+    VkDescriptorSetLayout dsl;
+    VkDescriptorSetLayoutCreateInfo dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 2, .pBindings = binds };
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx->dev, &dslci, NULL, &dsl));
+    VkDescriptorPoolSize dps[2] = {
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 },
+    };
+    VkDescriptorPool dp;
+    VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = dps };
+    VK_CHECK(vkCreateDescriptorPool(ctx->dev, &dpci, NULL, &dp));
+    VkDescriptorSet ds;
+    VkDescriptorSetAllocateInfo dsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl };
+    VK_CHECK(vkAllocateDescriptorSets(ctx->dev, &dsai, &ds));
+    VkDescriptorImageInfo dii = { sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorBufferInfo dbi = { out_buf, 0, out_sz };
+    VkWriteDescriptorSet writes[2] = {
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii },
+        { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 1,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi },
+    };
+    vkUpdateDescriptorSets(ctx->dev, 2, writes, 0, NULL);
+
+    VkPipelineLayout pl;
+    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &dsl };
+    VK_CHECK(vkCreatePipelineLayout(ctx->dev, &plci, NULL, &pl));
+
+    VkShaderModule cs;
+    if (create_shader_module(ctx->dev, comp_fp16_fetch_fixed_comp_spv,
+                             sizeof(comp_fp16_fetch_fixed_comp_spv), &cs)) return 1;
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs, .pName = "main" },
+        .layout = pl,
+    };
+    VkPipeline pipe;
+    VK_CHECK(vkCreateComputePipelines(ctx->dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe));
+
+    if (alloc_cmd(ctx, &cmd)) return 1;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+    vkCmdDispatch(cmd, 1, 1, 1);
+    if (submit_and_wait(ctx, cmd)) return 1;
+
+    float *o;
+    VK_CHECK(vkMapMemory(ctx->dev, out_mem, 0, out_sz, 0, (void **)&o));
+    printf("  texelFetch (0,0)=%g (1,0)=%g (0,1)=%g (1,1)=%g (0,2)=%g (0,3)=%g\n",
+           o[0], o[1], o[2], o[3], o[4], o[5]);
+    printf("  texture()  (0,0)=%g (0,1)=%g\n", o[6], o[7]);
+    printf("  expected   (0,0)=0 (1,0)=0.25 (0,1)=1 (1,1)=1.25 (0,2)=2 (0,3)=3\n");
+    int err = 0;
+    /* expect[] is indexed by texel k = y*4 + x */
+    if (o[0] != expect[0] || o[1] != expect[1] || o[2] != expect[4] ||
+        o[3] != expect[5] || o[4] != expect[8] || o[5] != expect[12]) {
+        fprintf(stderr, "FAIL compute_fp16_tex_fixed\n");
+        err = 1;
+    }
+    vkUnmapMemory(ctx->dev, out_mem);
+
+    vkDestroyPipeline(ctx->dev, pipe, NULL);
+    vkDestroyShaderModule(ctx->dev, cs, NULL);
+    vkDestroyPipelineLayout(ctx->dev, pl, NULL);
+    vkDestroyDescriptorPool(ctx->dev, dp, NULL);
+    vkDestroyDescriptorSetLayout(ctx->dev, dsl, NULL);
+    vkDestroyBuffer(ctx->dev, out_buf, NULL);
+    vkFreeMemory(ctx->dev, out_mem, NULL);
+    vkDestroySampler(ctx->dev, sampler, NULL);
+    vkDestroyImageView(ctx->dev, view, NULL);
+    vkDestroyImage(ctx->dev, img, NULL);
+    vkFreeMemory(ctx->dev, img_mem, NULL);
+    vkDestroyBuffer(ctx->dev, stage, NULL);
+    vkFreeMemory(ctx->dev, stage_mem, NULL);
+    if (!err) printf("PASS compute_fp16_tex_fixed (hardcoded coords)\n");
+    return err;
+}
+
+/* Verify gl_GlobalInvocationID for a 2D dispatch.
+ *
+ * Every other compute test in this file dispatches 1x1x1, so
+ * gl_GlobalInvocationID.y is never exercised. That is exactly the gap the
+ * upscaler fell through: it dispatches 2D and its Y coordinate is broken.
+ */
+static int test_compute_globalid_2d(struct vk_ctx *ctx)
+{
+    const uint32_t W = 4, H = 4;
+    const VkDeviceSize out_sz = 12288 * sizeof(uint32_t);
+    VkBuffer out_buf; VkDeviceMemory out_mem;
+    if (create_buffer(ctx, out_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &out_buf, &out_mem)) return 1;
+
+    VkDescriptorSetLayoutBinding bind = {
+        0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
+    VkDescriptorSetLayout dsl;
+    VkDescriptorSetLayoutCreateInfo dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 1, .pBindings = &bind };
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx->dev, &dslci, NULL, &dsl));
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 };
+    VkDescriptorPool dp;
+    VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps };
+    VK_CHECK(vkCreateDescriptorPool(ctx->dev, &dpci, NULL, &dp));
+    VkDescriptorSet ds;
+    VkDescriptorSetAllocateInfo dsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl };
+    VK_CHECK(vkAllocateDescriptorSets(ctx->dev, &dsai, &ds));
+    VkDescriptorBufferInfo dbi = { out_buf, 0, out_sz };
+    VkWriteDescriptorSet wr = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds,
+        .dstBinding = 0, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi };
+    vkUpdateDescriptorSets(ctx->dev, 1, &wr, 0, NULL);
+
+    VkPipelineLayout pl;
+    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &dsl };
+    VK_CHECK(vkCreatePipelineLayout(ctx->dev, &plci, NULL, &pl));
+    VkShaderModule cs;
+    if (create_shader_module(ctx->dev, comp_globalid_comp_spv,
+                             sizeof(comp_globalid_comp_spv), &cs)) return 1;
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs, .pName = "main" },
+        .layout = pl,
+    };
+    VkPipeline pipe;
+    VK_CHECK(vkCreateComputePipelines(ctx->dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe));
+
+    VkCommandBuffer cmd;
+    if (alloc_cmd(ctx, &cmd)) return 1;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+    vkCmdDispatch(cmd, W, H, 1);
+    if (submit_and_wait(ctx, cmd)) return 1;
+
+    uint32_t *o;
+    VK_CHECK(vkMapMemory(ctx->dev, out_mem, 0, out_sz, 0, (void **)&o));
+    int err = 0;
+    printf("  gl_GlobalInvocationID.y grid (expect row index), dispatch %ux%u:\n", W, H);
+    for (uint32_t y = 0; y < H; y++) {
+        printf("   ");
+        for (uint32_t x = 0; x < W; x++) {
+            uint32_t v = o[(y & 63u) * 64u + (x & 63u)];
+            uint32_t touched = o[8192u + (y & 63u) * 64u + (x & 63u)];
+            printf(" %6u%s", v, touched ? "" : "(unset)");
+        }
+        printf("\n");
+    }
+    for (uint32_t y = 0; y < H && !err; y++) {
+        for (uint32_t x = 0; x < W; x++) {
+            uint32_t v = o[(y & 63u) * 64u + (x & 63u)];
+            uint32_t gx = o[4096u + (y & 63u) * 64u + (x & 63u)];
+            if (v != y || gx != x) {
+                fprintf(stderr, "FAIL compute_globalid_2d at (%u,%u): got y=%u x=%u\n", x, y, v, gx);
+                err = 1;
+                break;
+            }
+        }
+    }
+    vkUnmapMemory(ctx->dev, out_mem);
+
+    vkDestroyPipeline(ctx->dev, pipe, NULL);
+    vkDestroyShaderModule(ctx->dev, cs, NULL);
+    vkDestroyPipelineLayout(ctx->dev, pl, NULL);
+    vkDestroyDescriptorPool(ctx->dev, dp, NULL);
+    vkDestroyDescriptorSetLayout(ctx->dev, dsl, NULL);
+    vkDestroyBuffer(ctx->dev, out_buf, NULL);
+    vkFreeMemory(ctx->dev, out_mem, NULL);
+    if (!err) printf("PASS compute_globalid_2d (gl_GlobalInvocationID x/y)\n");
+    return err;
+}
+
+/* fp16 storage-buffer round trip: float16_t in, float16_t out, fp32 math.
+ *
+ * This is how ncnn's Vulkan backend stores weights and blobs on a device with
+ * fp16 storage but no fp16 arithmetic, and it was the one path with no test
+ * coverage. Requires shaderFloat16 and storageBuffer16BitAccess. */
+static int test_compute_fp16_ssbo(struct vk_ctx *ctx)
+{
+    const uint32_t N = 16;
+
+    VkPhysicalDeviceFeatures2 feats2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+    };
+    VkPhysicalDevice16BitStorageFeatures s16 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+    };
+    VkPhysicalDeviceShaderFloat16Int8Features f16 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+    };
+    feats2.pNext = &s16;
+    s16.pNext = &f16;
+    vkGetPhysicalDeviceFeatures2(ctx->phys, &feats2);
+    if (!s16.storageBuffer16BitAccess || !f16.shaderFloat16) {
+        printf("SKIP compute_fp16_ssbo (fp16 storage/shader not supported)\n");
+        return 0;
+    }
+
+    const VkDeviceSize n_bytes = N * 2;  /* 16 x half */
+    VkBuffer in_buf, out_buf, f32_buf;
+    VkDeviceMemory in_mem, out_mem, f32_mem;
+    if (create_buffer(ctx, n_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &in_buf, &in_mem)) return 1;
+    if (create_buffer(ctx, n_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &out_buf, &out_mem)) return 1;
+    if (create_buffer(ctx, N * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                      &f32_buf, &f32_mem)) return 1;
+
+    float want[N];
+    uint16_t *ip;
+    VK_CHECK(vkMapMemory(ctx->dev, in_mem, 0, n_bytes, 0, (void **)&ip));
+    for (uint32_t i = 0; i < N; i++) {
+        float v = (float)i * 0.25f;      /* exact in fp16 */
+        ip[i] = half_bits(v);
+        want[i] = v * 2.0f + 1.0f;       /* also exact: 2k+1 with k*0.5 */
+    }
+    vkUnmapMemory(ctx->dev, in_mem);
+
+    VkDescriptorSetLayoutBinding binds[3] = {
+        { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+    };
+    VkDescriptorSetLayout dsl;
+    VkDescriptorSetLayoutCreateInfo dslci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 3, .pBindings = binds };
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx->dev, &dslci, NULL, &dsl));
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+    VkDescriptorPool dp;
+    VkDescriptorPoolCreateInfo dpci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps };
+    VK_CHECK(vkCreateDescriptorPool(ctx->dev, &dpci, NULL, &dp));
+    VkDescriptorSet ds;
+    VkDescriptorSetAllocateInfo dsai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl };
+    VK_CHECK(vkAllocateDescriptorSets(ctx->dev, &dsai, &ds));
+    VkDescriptorBufferInfo dbis[3] = {
+        { in_buf, 0, n_bytes }, { out_buf, 0, n_bytes }, { f32_buf, 0, N * 4 },
+    };
+    VkWriteDescriptorSet wr[3];
+    for (int i = 0; i < 3; i++) {
+        wr[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds,
+            .dstBinding = (uint32_t)i, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbis[i] };
+    }
+    vkUpdateDescriptorSets(ctx->dev, 3, wr, 0, NULL);
+
+    VkPipelineLayout pl;
+    VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &dsl };
+    VK_CHECK(vkCreatePipelineLayout(ctx->dev, &plci, NULL, &pl));
+    VkShaderModule cs;
+    if (create_shader_module(ctx->dev, comp_fp16_ssbo_comp_spv,
+                             sizeof(comp_fp16_ssbo_comp_spv), &cs)) return 1;
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs, .pName = "main" },
+        .layout = pl,
+    };
+    VkPipeline pipe;
+    VK_CHECK(vkCreateComputePipelines(ctx->dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe));
+
+    VkCommandBuffer cmd;
+    if (alloc_cmd(ctx, &cmd)) return 1;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+    vkCmdDispatch(cmd, 1, 1, 1);
+    if (submit_and_wait(ctx, cmd)) return 1;
+
+    uint16_t *op; float *fp;
+    VK_CHECK(vkMapMemory(ctx->dev, out_mem, 0, n_bytes, 0, (void **)&op));
+    VK_CHECK(vkMapMemory(ctx->dev, f32_mem, 0, N * 4, 0, (void **)&fp));
+    int err = 0;
+    printf("  fp16 SSBO  i :  want  f32got  fp16got\n");
+    for (uint32_t i = 0; i < N; i++) {
+        float g16 = half_to_float(op[i]);
+        printf("             %2u : %6.2f  %6.2f  %6.2f\n", i, want[i], fp[i], g16);
+        if (fp[i] != want[i] || g16 != want[i]) {
+            fprintf(stderr, "FAIL compute_fp16_ssbo[%u]: want=%g f32=%g fp16=%g\n",
+                    i, want[i], fp[i], g16);
+            err = 1;
+        }
+    }
+    vkUnmapMemory(ctx->dev, out_mem);
+    vkUnmapMemory(ctx->dev, f32_mem);
+
+    vkDestroyPipeline(ctx->dev, pipe, NULL);
+    vkDestroyShaderModule(ctx->dev, cs, NULL);
+    vkDestroyPipelineLayout(ctx->dev, pl, NULL);
+    vkDestroyDescriptorPool(ctx->dev, dp, NULL);
+    vkDestroyDescriptorSetLayout(ctx->dev, dsl, NULL);
+    vkDestroyBuffer(ctx->dev, in_buf, NULL);
+    vkFreeMemory(ctx->dev, in_mem, NULL);
+    vkDestroyBuffer(ctx->dev, out_buf, NULL);
+    vkFreeMemory(ctx->dev, out_mem, NULL);
+    vkDestroyBuffer(ctx->dev, f32_buf, NULL);
+    vkFreeMemory(ctx->dev, f32_mem, NULL);
+    if (!err) printf("PASS compute_fp16_ssbo (float16_t SSBO round trip)\n");
     return err;
 }
 
@@ -3466,8 +4147,26 @@ int main(void)
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    /* fp16 storage/shader features, needed by compute_fp16_ssbo. Request them
+     * only when the device advertises them. */
+    VkPhysicalDevice16BitStorageFeatures en16 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
+    };
+    VkPhysicalDeviceShaderFloat16Int8Features enf16 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+    };
+    {
+        VkPhysicalDeviceFeatures2 q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        q.pNext = &en16;
+        en16.pNext = &enf16;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &q);
+        enf16.pNext = NULL;
+        en16.pNext = &enf16;
+    }
+
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = &en16,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
         .pEnabledFeatures = &enabled_feats,
@@ -3501,6 +4200,10 @@ int main(void)
     if (RUN(14)) fails += test_instanced_divisor_u32_crossover(&ctx);
     if (RUN(15)) fails += test_sampler_lod_cts(&ctx);
     if (RUN(16)) fails += test_zink_shader_object(&ctx);
+    if (RUN(20)) fails += test_compute_fp16_tex(&ctx);
+    if (RUN(21)) fails += test_compute_fp16_tex_fixed(&ctx);
+    if (RUN(22)) fails += test_compute_globalid_2d(&ctx);
+    if (RUN(23)) fails += test_compute_fp16_ssbo(&ctx);
 
     if (only && strstr(only, "[17]")) fails += test_graphics(&ctx, false, false);
     if (only && strstr(only, "[18]")) fails += test_graphics(&ctx, true, false);

@@ -1,0 +1,15 @@
+#version 450
+/* Record gl_GlobalInvocationID for a 2D dispatch.
+ * Indices are masked so an out-of-range Y cannot hide behind a discarded write. */
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) writeonly buffer Out {
+    uint data[];
+} buf;
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint idx = (y & 63u) * 64u + (x & 63u);
+    buf.data[idx] = y;             /* the value we want to check */
+    buf.data[4096u + (y & 63u) * 64u + (x & 63u)] = x;
+    buf.data[8192u + (y & 63u) * 64u + (x & 63u)] = 1u; /* touched marker */
+}

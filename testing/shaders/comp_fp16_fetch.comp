@@ -1,0 +1,25 @@
+#version 450
+/* Fetch an RGBA16F texel and write the raw values to an SSBO.
+ *
+ * This exists because ncnn's Vulkan backend uses fp16 *storage* for its
+ * weights and intermediate blobs, and the upscaler produces garbage on
+ * Fermi. R8G8B8A8_UNORM sampling is covered by the other tests, so a
+ * failure here with those passing points squarely at the fp16 path.
+ */
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(set = 0, binding = 1) writeonly buffer Out {
+    float data[];
+} buf;
+
+void main() {
+    ivec2 coord = ivec2(int(gl_GlobalInvocationID.x), int(gl_GlobalInvocationID.y));
+    vec4 v = texelFetch(uTex, coord, 0);
+    /* Row stride is 4 (the test texture is 4 texels wide). */
+    uint base = (uint(gl_GlobalInvocationID.y) * 4u + uint(gl_GlobalInvocationID.x)) * 4u;
+    buf.data[base + 0u] = v.x;
+    buf.data[base + 1u] = v.y;
+    buf.data[base + 2u] = v.z;
+    buf.data[base + 3u] = v.w;
+}

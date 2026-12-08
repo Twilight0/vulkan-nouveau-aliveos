@@ -59,6 +59,65 @@ static uint32_t find_mem_type(VkPhysicalDevice phys, uint32_t filter, VkMemoryPr
     exit(1);
 }
 
+/* Correctness gate.
+ *
+ * The throughput loop cannot distinguish "fast" from "not executing":
+ * mapped[0] starts at 1 and doubles per dispatch, so after 10,000 dispatches
+ * it is 0 whether every dispatch ran or none did. A short run with a small,
+ * unambiguous expected value does detect skipped or corrupted dispatches.
+ *
+ * This exists because 1:26.3.1-8 gated the Fermi CTA config on "shader
+ * changed" and the throughput number improved 2.16x while the dispatches
+ * were in fact being mis-executed.
+ */
+static int validate_dispatches(VkDevice dev, VkQueue queue, VkCommandPool pool,
+                               VkPipeline pipe, VkPipelineLayout layout,
+                               VkDescriptorSet dset, VkBuffer buf, uint32_t * mapped) {
+    (void)buf;
+    const int n = 8;
+    mapped[0] = 1u;
+
+    VkCommandBuffer cmd;
+    VkCommandBufferAllocateInfo cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
+
+    VkCommandBufferBeginInfo cbbi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &dset, 0, NULL);
+    for (int i = 0; i < n; i++)
+        vkCmdDispatch(cmd, 1, 1, 1);
+    VK_CHECK(vkEndCommandBuffer(cmd));
+
+    VkFence fence;
+    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VK_CHECK(vkCreateFence(dev, &fci, NULL, &fence));
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+    };
+    VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+    VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+
+    uint32_t expect = 1u << n;
+    int ok = (mapped[0] == expect);
+    printf("%-32s | %5d dispatches |            expected %u, got %-10u | %s\n",
+           "validate (correctness)", n, expect, mapped[0], ok ? "PASS" : "FAIL");
+
+    vkDestroyFence(dev, fence, NULL);
+    vkFreeCommandBuffers(dev, pool, 1, &cmd);
+    return ok;
+}
+
 static void run_bench(VkDevice dev, VkQueue queue, VkCommandPool pool,
                       VkPipeline pipe, VkPipelineLayout layout, VkDescriptorSet dset,
                       VkBuffer buf, uint32_t * mapped, int n_dispatches, int with_barriers,
@@ -297,6 +356,12 @@ int main(int argc, char ** argv) {
 
     // Warmup
     run_bench(dev, gfx_q, gfx_pool, pipe, layout, dset, buf, mapped, 100, 1, "warmup");
+    if (!validate_dispatches(dev, gfx_q, gfx_pool, pipe, layout, dset, buf, mapped)) {
+        fprintf(stderr, "\nFAIL: compute dispatches are not executing correctly.\n"
+                        "Throughput numbers below are meaningless.\n");
+        return 1;
+    }
+
     run_bench(dev, gfx_q, gfx_pool, pipe, layout, dset, buf, mapped, n_dispatches, 0, "gfx_queue no_barrier");
     run_bench(dev, gfx_q, gfx_pool, pipe, layout, dset, buf, mapped, n_dispatches, 1, "gfx_queue with_barrier");
 

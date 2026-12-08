@@ -1,0 +1,25 @@
+#version 450
+/* fp16 storage buffer round-trip, the way ncnn's Vulkan backend uses it:
+ * float16_t packed arrays in SSBOs, arithmetic done in float.
+ *
+ * ncnn reports fp16-p/s/a=1/1/0 on this device (packing + storage, no
+ * arithmetic), and no existing test exercises a float16_t SSBO.
+ */
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf  { float16_t in_data[]; } src;
+layout(set = 0, binding = 1) writeonly buffer OutBuf { float16_t out_data[]; } dst;
+layout(set = 0, binding = 2) writeonly buffer F32Out { float f[]; } f32;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    /* read as fp16, promote, do the arithmetic in fp32, store back as fp16 */
+    float v = float(src.in_data[i]);
+    float r = v * 2.0 + 1.0;
+    dst.out_data[i] = float16_t(r);
+    f32.f[i] = r;
+}

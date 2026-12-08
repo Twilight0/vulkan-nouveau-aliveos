@@ -1,7 +1,11 @@
 CC ?= gcc
 MINGW_CC ?= x86_64-w64-mingw32-gcc
 MESA_INC := $(wildcard ../src/mesa-*/include)
-CFLAGS ?= -O2 -Wall -Wextra -Werror $(addprefix -I,$(MESA_INC))
+# -Wno-unused-*: vk_smoke.c carries a few dead helpers/SPIR-V blobs that
+# predate this file's last cleanup; they are harmless but break -Werror.
+CFLAGS ?= -O2 -Wall -Wextra -Werror \
+          -Wno-unused-function -Wno-unused-const-variable \
+          $(addprefix -I,$(MESA_INC))
 LDFLAGS ?= -lvulkan
 
 SPV_HEADERS = \
@@ -19,7 +23,11 @@ SPV_HEADERS = \
 	shaders/instanced_div.vert.spv.h \
 	shaders/instanced_div.frag.spv.h \
 	shaders/sampler_lod.vert.spv.h \
-	shaders/sampler_lod.frag.spv.h
+	shaders/sampler_lod.frag.spv.h \
+	shaders/comp_fp16_fetch.comp.spv.h \
+	shaders/comp_fp16_fetch_fixed.comp.spv.h \
+	shaders/comp_globalid.comp.spv.h \
+	shaders/comp_fp16_ssbo.comp.spv.h
 
 all: vk_smoke bench_compute_dispatch
 

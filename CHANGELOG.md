@@ -4,6 +4,16 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.1-9] - 2026-12-08
+
+### Fixed & Changed
+- `0012-nouveau-nvk-fermi-tex-pool-and-flush.patch`:
+  - Program Fermi compute (`NV90C0`, `< KEPLER_COMPUTE_A`) `SET_TEX_HEADER_POOL` and `SET_TEX_SAMPLER_POOL` in `nvk_queue.c` + `INVALIDATE_{TEXTURE_HEADER,SAMPLER}_CACHE_NO_WFI` in `nvk_cmd_dispatch.c` instead of Kepler `NVA0C0` methods.
+  - Emit `TSC_FLUSH` (`0x1330`) and `TIC_FLUSH` (`0x1334`) in `nvk_cmd_buffer_emit_bound_tex()` whenever descriptor slot bindings change.
+
+### Testing & Documentation
+- Added `validate_dispatches()` correctness gate to `testing/bench_compute_dispatch.c`, expanded `testing/vk_smoke.c` with `comp_fp16_{fetch,fetch_fixed,ssbo}` and `comp_globalid` compute tests, added `testing/cl_bench.py` / `testing/cl_dnn_upscale.py` and `EXPERIMENT-disable-descriptor-cache.patch`, and recorded Rusticl / upscaler / `TIC`/`TSC` findings in `TODO.md`.
+
 ## [1:26.3.1-8] - 2026-12-07
 
 ### Performance

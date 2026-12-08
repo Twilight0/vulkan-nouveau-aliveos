@@ -1,0 +1,36 @@
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -4464,7 +4464,7 @@
+       if (shader->bound_tex_map.tex_count > 0) {
+          uint32_t group = nvk_cbuf_binding_for_stage(stage, false);
+          nvk_cmd_buffer_emit_bound_tex(cmd, desc, &shader->bound_tex_map,
+-                                       cmd->state.gfx.fermi_tex[stage],
++                                       NULL, /* FERMI_TEX_CACHE_DISABLED */
+                                        SUBC_NV9097,
+                                        0x2400 + 0x20 * group,
+                                        0x2404 + 0x20 * group);
+@@ -4472,7 +4472,7 @@
+ 
+       if (shader->bound_su_map.su_count > 0)
+          nvk_cmd_buffer_emit_bound_su(cmd, desc, &shader->bound_su_map,
+-                                      cmd->state.gfx.fermi_su,
++                                      NULL, /* FERMI_SU_CACHE_DISABLED */
+                                       SUBC_NV9097);
+    }
+ }
+--- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
++++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
+@@ -226,11 +226,11 @@
+        cmd->state.cs.shader != NULL) {
+       nvk_cmd_buffer_emit_bound_tex(cmd, desc,
+                                     &cmd->state.cs.shader->bound_tex_map,
+-                                    cmd->state.cs.fermi_tex,
++                                    NULL, /* FERMI_TEX_CACHE_DISABLED */
+                                     SUBC_NV90C0, 0x0228, 0x022c);
+       nvk_cmd_buffer_emit_bound_su(cmd, desc,
+                                    &cmd->state.cs.shader->bound_su_map,
+-                                   cmd->state.cs.fermi_su,
++                                   NULL, /* FERMI_SU_CACHE_DISABLED */
+                                    SUBC_NV90C0);
+    }
+ 

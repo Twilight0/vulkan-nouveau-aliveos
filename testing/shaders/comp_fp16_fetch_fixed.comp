@@ -1,0 +1,18 @@
+#version 450
+/* Fetch four HARDCODED coordinates, so a failure cannot be blamed on the
+ * Y coordinate derived from gl_GlobalInvocationID. */
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(set = 0, binding = 1) writeonly buffer Out {
+    float data[];
+} buf;
+void main() {
+    buf.data[0]  = texelFetch(uTex, ivec2(0, 0), 0).x;
+    buf.data[1]  = texelFetch(uTex, ivec2(1, 0), 0).x;
+    buf.data[2]  = texelFetch(uTex, ivec2(0, 1), 0).x;
+    buf.data[3]  = texelFetch(uTex, ivec2(1, 1), 0).x;
+    buf.data[4]  = texelFetch(uTex, ivec2(0, 2), 0).x;
+    buf.data[5]  = texelFetch(uTex, ivec2(0, 3), 0).x;
+    buf.data[6]  = texture(uTex, vec2(0.5 / 4.0, 0.5 / 4.0)).x;
+    buf.data[7]  = texture(uTex, vec2(0.5 / 4.0, 1.5 / 4.0)).x;
+}

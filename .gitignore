@@ -6,6 +6,7 @@ build/
 *.tar.zst
 *.sig
 testing/vk_smoke
+testing/bench_compute_dispatch
 testing/d3d11_smoke.exe
 testing/wineprefix/
 *.log
