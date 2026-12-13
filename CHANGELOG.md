@@ -4,6 +4,20 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.1-11] - 2026-12-13
+
+### Maxwell 1 Compression & Wayland Presentation (`0013`–`0017`)
+- `0013-nouveau-nvk-enable-maxwell-compression.patch`: enable NVK/NIL image compression when the kernel advertises the local `NOUVEAU_GETPARAM_COMPRESSION` parameter, and read `NOUVEAU_GETPARAM_COMP_PAGE_SHIFT` after `DRM_NOUVEAU_VM_INIT`, so compressed allocations align to the VMM's actual compressed page (`128K` on GM10x, `64K` on GP100+). `NVK_DEBUG=no_compression` disables it for A/B testing.
+- `0014-nouveau-nvk-skip-redundant-sync-exec.patch`: make the extra empty `DRM_NOUVEAU_EXEC` error probe opt-in via `NVK_SYNC_ERROR_CHECK`, so the normal fence-wait path issues one ioctl instead of two.
+- `0015-nouveau-nvk-page-align-compression.patch`: align compressed allocations to the VMM's compressed page (`128K` on GM10x, `64K` on GP100+), pad the reported image size to one page, and compress sub-page images as well. `NVK_COMPRESS_MIN_KB` bounds the padding waste (default `64`, i.e. at most 2x; `0` compresses every compressible image). Compressed images now also require a dedicated allocation, so apps cannot silently fall back to a non-dedicated allocation and lose compression.
+- `0016-nouveau-nvk-wayland-feedback-queue.patch`: move the dma-buf feedback proxy to the display event queue so private-queue roundtrips see `main_device`/tranche events.
+- `0017-nouveau-nvk-wayland-cross-gpu-explicit-sync.patch`: skip explicit sync when the compositor's display device differs from the client. Prefer the compositor `SCANOUT` tranche, then `main_device`, then the first sampling tranche; the cross-GPU release timeline falls back to implicit sync instead of stalling.
+
+### Packaging
+- `pkgrel` bump (`1:26.3.1-10` -> `1:26.3.1-11`), with the new patches added to `source` and `sha256sums`.
+
+---
+
 ## [1:26.3.1-10] - 2026-12-08
 
 ### Packaging

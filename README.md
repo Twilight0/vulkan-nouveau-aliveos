@@ -15,6 +15,10 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
   - `FERMI_COMPUTE_A` (`0x90c0`) compute dispatch (`nvk_cmd_dispatch_fermi`), `NV90C0_SET_SHADER_LOCAL_MEMORY_E` + `CRS_SIZE` handling, and 3D-after-compute constant buffer / shader cache restoration.
   - 8-slot hardware `SU` surface binding (`SULD`/`SUST`, `nvk_bound_su_map`) for both storage images and `VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER` (`nvk_buffer_view`).
 
+- **Maxwell 1 Compression & Wayland Presentation (`0013`–`0017`):**
+   - Enables NVK image compression when the kernel advertises `NOUVEAU_GETPARAM_COMPRESSION`, reads the compressed page shift after `DRM_NOUVEAU_VM_INIT` so allocations align to the VMM's actual page (`128K` on GM10x, `64K` on GP100+), pads sub-page images up to one page (`NVK_COMPRESS_MIN_KB`, default `64`), and requires a dedicated allocation for compressed images. The extra sync-exec error probe is opt-in (`NVK_SYNC_ERROR_CHECK`).
+   - Moves the Wayland dma-buf feedback proxy to the display queue and falls back to implicit sync when the compositor runs on a different GPU, so the cross-GPU release timeline does not stall.
+
 ## Status & Verification
 
 Tested on NVIDIA GeForce GT 555M (`GF106M` / `NVC3`, `SM21`) with `nouveau-dkms` and `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1`:
