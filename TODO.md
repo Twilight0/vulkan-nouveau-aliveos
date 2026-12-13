@@ -1436,3 +1436,20 @@ driver work, valuable in its own right, not a prerequisite for anything else.
   slot management.
 - Any upstream NVK commit touching `nvk_cmd_buffer_emit_bound_tex` after this
   bring-up; the function was rewritten several times.
+
+---
+
+## 13. Candidates from `nouveau-dkms` PR #59 (Maxwell 1 Compression & Wayland WSI)
+
+Tracked here rather than bundling a separate `mesa/` tree inside `nouveau-dkms`:
+
+- [x] **NVK Maxwell 1 Image Compression (`NOUVEAU_GETPARAM_COMPRESSION` `0x1000` / `COMP_PAGE_SHIFT` `0x1001`)** *(merged via PR #5)*
+  - Source reference: `nouveau-dkms` PR #59 (`mesa/patches/0001-nvk-enable-maxwell-compression.patch`, `0004-nvk-keep-small-images-uncompressed.patch`), paired with `nouveau-dkms` `0033`/`0034`/`0036`/`0037`/`0038`.
+  - Queries `NOUVEAU_GETPARAM_COMPRESSION` (`0x1000`) & `COMP_PAGE_SHIFT` (`0x1001`) to enable `has_compression` on `MAXWELL_A+` and keeps sub-2 MiB images uncompressed (or aligns to the GPU's comp page shift) so 64K-aligned images do not fall back to 4K and fault.
+- [x] **Skip Redundant Empty `DRM_NOUVEAU_EXEC` Sync Check** *(merged via PR #5)*
+  - Source reference: `nouveau-dkms` PR #59 (`mesa/patches/0002-nvk-skip-redundant-sync-exec.patch`) — gate the extra empty `DRM_NOUVEAU_EXEC` check in `nvkmd_nouveau_ctx.c` behind `NVK_SYNC_ERROR_CHECK=1`.
+- [x] **Wayland WSI Fixes for Hybrid / Optimus Systems** *(merged via PR #5)*
+  - `0016-nvk-wayland-feedback-queue.patch`: move `zwp_linux_dmabuf_feedback_v1` proxy onto `display->queue` in `src/vulkan/wsi/wsi_common_wayland.c` so `main_device`/tranche feedback events are processed during the private-queue roundtrip.
+  - `0017-nvk-wayland-cross-gpu-explicit-sync.patch`: fall back from Wayland explicit sync to implicit sync when the compositor's scanout/`main_device` differs from the client GPU to avoid cross-GPU release-timeline stalls.
+- [ ] **Optional Benchmark Tool (`vk-offscreen`) & Mesa `26.3.2` Rebase**
+  - Consider adopting `offscreen-compress` (`vk-offscreen`) under `testing/` for dedicated non-swapchain compression A/B measurements, and rebase `vulkan-nouveau-aliveos` onto Mesa `26.3.2` when ready.
