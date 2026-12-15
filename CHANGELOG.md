@@ -14,8 +14,12 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 - `0024-nouveau-nak-post-ra-mov-prop.patch`: adds `opt_mov_prop` after `lower_copy_swap`, which forwards scalar GPR copies and constant aliases within each basic block, drops self and no-op moves, and uses CFG liveness (including the implicit fragment and geometry output registers live at `Exit`) to delete moves whose destinations are dead.
 - Synthetic shaders on GM108, identical readback hashes: `vk-dense` 1257 -> 691 instructions, `vk-branch` 911 -> 485, `vk-dense2` 418 -> 258, `vk-loop` 157 -> 127.
 
+### Conservative Depth Hints for ZCULL Bounds (`0025`)
+- `0025-nouveau-nvk-zcull-conservative-depth-hints.patch`: backports upstream Mesa `6d4d60f1` ("nvk,nak: Use conservative depth hints for zcull", MR 46195). `layout(depth_less)` and `layout(depth_greater)` propagate from NIR through `nak_shader_info` into the `z_min_unbounded_enable` and `z_max_unbounded_enable` flags of `SET_ZCULL_BOUNDS`.
+- A fragment shader that writes `gl_FragDepth` with a known direction no longer marks both ZCULL bounds unbounded; only the bound it can actually move is.
+
 ### Packaging
-- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-3` across 2 commits, each adding its patch to `source` and `sha256sums`.
+- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-4` across 3 commits, each adding its patch to `source` and `sha256sums`.
 
 ---
 

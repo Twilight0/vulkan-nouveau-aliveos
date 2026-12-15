@@ -6,6 +6,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 ## What Is Implemented
 
+- **Conservative Depth Hints for ZCULL (`0025`):**
+  - Backports upstream Mesa `6d4d60f1` (MR 46195): `layout(depth_less)` and `layout(depth_greater)` now reach `SET_ZCULL_BOUNDS`, so a depth-writing shader only unbounds the ZCULL bound it can actually move.
 - **Post-RA Copy Propagation (`0024`):**
   - Adds `opt_mov_prop` after `lower_copy_swap`: forwards scalar GPR copies and constant aliases within each block, drops no-op moves, and deletes moves whose destinations are dead across the CFG.
 - **Uniform-If Reconvergence Elision (`0023`):**
