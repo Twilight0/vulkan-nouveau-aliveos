@@ -1457,3 +1457,45 @@ Tracked here rather than bundling a separate `mesa/` tree inside `nouveau-dkms`:
   - Rebased the patch queue (`0001`–`0017`) onto Mesa `26.3.2`; all patches apply with `patch -Np1 --fuzz=0`.
 - [ ] **Optional Benchmark Tool (`vk-offscreen`)**
   - Consider adopting `offscreen-compress` (`vk-offscreen`) under `testing/` for dedicated non-swapchain compression A/B measurements.
+
+---
+
+## 14. NAK Passes, ZCULL Depth Hints and Replay Tooling (`0023`–`0027`)
+
+Measured on a GM108M (`10de:1347`, one GPC, three TPCs) with the ZCULL geometry
+that `nouveau-dkms` `0035` reports through `DRM_IOCTL_NOUVEAU_GET_ZCULL_INFO`.
+Readback hashes were identical before and after every pass.
+
+- [x] **Uniform-If Reconvergence Elision and Jump Threading (`0023`)**
+  - Pre-Volta: drops the `SSY`/`SYNC` pair around an `if` whose arms NIR marks non-divergent, and runs `opt_jump_thread` on `sm < 70` as well.
+- [x] **Post-RA Copy Propagation (`0024`)**
+  - New `opt_mov_prop` after `lower_copy_swap`: `vk-dense` 1257 -> 691 instructions, `vk-branch` 911 -> 485.
+- [x] **Conservative Depth Hints for ZCULL (`0025`)**
+  - Backport of upstream Mesa `6d4d60f1` (MR 46195): `layout(depth_less)` and `layout(depth_greater)` reach `SET_ZCULL_BOUNDS`.
+- [x] **Constant Copy CSE (`0026`)**
+  - Merges identical immediate copies within a block before the pre-RA scheduler runs.
+- [x] **NIR Dump and Replay (`0027`)**
+  - `nak-replay` executable plus the `/tmp/nvk-dump-nir` hook in `nvk_shader.c`.
+- [x] **`0023`–`0026` Together, Interleaved A/B on GM108 (1600x900, 1176 MHz)**
+  - Against the queue without them: `vk-stress64` 8-layer discard 28 -> 63 FPS and plain 176 -> 348 FPS (three rounds), `vk-dense` 283 -> 382 FPS and `vk-loop` 497 -> 540 FPS (seven rounds). `vk-gr-stress64 texture_bc1`, vertex and 16-draw-dynamic workloads are unchanged within noise.
+- [x] **ZCULL Itself, Measured**
+  - Prepass followed by a fully depth-rejected main pass with a `discard` shader, ZCULL forced off through the ioctl-failing preload shim: 216 -> 347 FPS (+60%) at 16 layers, 216 -> 342 FPS at one layer. Workloads without `discard` sit at about 214 FPS in both modes and cannot show a ZCULL effect, so this is the positive control to use.
+- [x] **ZCULL With an Active Stencil Test**
+  - `vk-stencil-zcull` (currently in `nouveau-dkms` `scratch/zcull-test`) runs seeded random scripts of draws with random depth/stencil states, mid-pass `vkCmdClearAttachments` and render pass boundaries with every load-op combination, and checks colour and stencil against a CPU model of the API: 2,899 model-checked `D32_SFLOAT_S8_UINT` cases and about 3,000 `D24_UNORM_S8_UINT` cases, byte-identical with ZCULL on and off and equal to the model. Upstream's `TODO: zcull for depth-stencil` in `nvk_cmd_draw.c` is not a correctness gap on Maxwell 1 for what this covers.
+- [x] **Whole-Image Clears Are Safe by Construction**
+  - NVK implements `vkCmdClearDepthStencilImage` as an internal render pass, so the ZCULL state is made conservative and stored as for any other pass. 80 model-checked scripts clear depth and stencil between passes with no difference.
+- [ ] **Depth Images With `TRANSFER_DST` Usage**
+  - NVK refuses ZCULL for any depth image that can be written outside the depth-attachment path (`nvk_image.c`: "We don't know how to update the zcull data"). A local experimental build that allows `TRANSFER_DST` (NVK's `NOZC` log confirms the plane is then allocated) passes 80 of 80 random scripts that upload depth and stencil with `vkCmdCopyBufferToImage` between passes, but one script ends with different depth contents with ZCULL on than off while colour and stencil are equal. Left, in this order:
+    - find what that depth difference is (dump and compare the depth planes of case 29, seed 4);
+    - decide the invalidation: either make every transfer write of a depth aspect leave the stored ZCULL data conservative (an internal `DONT_CARE` pass after `vkCmdCopyBufferToImage`, `vkCmdCopyImage`, `vkCmdBlitImage` and `vkCmdResolveImage`, the way `clear_image` already does), or stop loading the stored data for such images;
+    - `nvk_cmd_copy_image_ce()` asserts `dst->zcull.nil.size_B == 0`; replace that assert with real handling;
+    - re-run the scripts, then the prepass workload, to confirm cross-pass culling survives;
+    - check with the `NOZC` log which usage bits keep a real DXVK game's depth images off ZCULL. If it is `TRANSFER_DST`, this item is what turns ZCULL on for games.
+- [ ] **Move `vk-stencil-zcull` and `run-matrix.sh` Into `testing/`**
+  - They live in gitignored scratch; the package repo's `testing/` is where they belong once the item above settles.
+- [ ] **Fermi Hardware Check for `0023`/`0024`/`0026`**
+  - These three passes have no SM gate, so they change `SM20`/`SM21` codegen too, and only Maxwell 1 has run them on hardware. Before relying on them for Fermi, run `testing/vk_smoke`, `testing/d3d11_smoke.exe` under Wine and `vkcube` on the GT 555M, or gate them behind `sm >= 50` until that is done.
+- [ ] **Scheduler Bypass at Low Register Pressure (not merged)**
+  - Skipping the pre-RA list scheduler when no block exceeds 40 GPRs lowers NAK's static cycle count by 10% but costs 8.6% on `vk-gr-stress64 texture_bc1` (290 -> 265 FPS, seven interleaved rounds, ranges fully separated) with no gain on `vk-dense`: it drops the hoisting that hides texture latency. Worth revisiting only with a scope limited to shaders without memory operations.
+- [ ] **ZCULL Coverage Against Resolution**
+  - On this GM108 the 2048-aliquot pool gives 16 of 16 subregions at 720p and 1600x900, coarse 16 of 16 at 1080p and 1440p, and 8 of 16 at 4K. Measure the prepass workload at those sizes with ZCULL on versus off before changing the allocator heuristic; nothing above about 67 MP is allocated at all.
