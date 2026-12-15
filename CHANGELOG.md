@@ -4,6 +4,18 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-4] - 2026-12-15
+
+### Robust Bounded UBO Load Vectorization (`0020`)
+- `0020-nouveau-nvk-nak-vectorize-bounded-ubo-loads.patch`: defer `load_global_constant_bounded` lowering until after `nir_opt_load_store_vectorize()`, teach the vectorizer about bounded constant loads, and lower the resulting vector after vectorization. On SM50 the bounded load is emitted as one branch/zero-phi per vector instead of one branch per scalar.
+- `vk-vs-heavy64 16 1048576 40 1` (CoD2-style robust vertex shader): vertex instructions `1500` -> `543`, FPS `37.7` -> `111.2` (non-robust `124` instructions / `113.1` FPS). Readback hash `5f9eb3fedcef8383` is unchanged.
+- Existing NVK synthetic hashes remain unchanged (`vertex`, `texture_bc1`, `texture_bc3`, `texture_bc1_mip`, `dynamic`, `dynamic_load`).
+
+### Packaging
+- `pkgrel` bump (`1:26.3.2-3` -> `1:26.3.2-4`), with `0020` added to `source` and `sha256sums`.
+
+---
+
 ## [1:26.3.2-3] - 2026-12-15
 
 ### NAK Literal Constants in the Driver Constant Bank (`0019`)
