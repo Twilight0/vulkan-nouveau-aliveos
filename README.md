@@ -6,6 +6,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 ## What Is Implemented
 
+- **Uniform-If Reconvergence Elision (`0023`):**
+  - Drops the pre-Volta `SSY`/`SYNC` pair around an `if` whose arms NIR marks non-divergent, and runs NAK's jump-threading and fall-through pass on pre-Volta shaders as well.
 - **NAK `SM20`/`SM21` Shader Emission (`0001`):**
   - Fermi `SM20`/`SM21` instruction encoding (`encode_sm20_shader`), 8-instruction 64-byte block packing without Kepler software scheduling words, and `SM20` legalization/lowering fixes.
 - **Vertex UBO Constant-Bank Promotion (`0022`):**

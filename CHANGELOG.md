@@ -4,6 +4,17 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [Unreleased] - 2026-12-16
+
+### Pre-Volta Uniform-If Reconvergence Elision and Jump Threading (`0023`)
+- `0023-nouveau-nak-elide-uniform-if-sync-and-thread-jumps.patch`: drops the `SSY`/`SYNC` reconvergence pair around an `if` whose arms NIR marks non-divergent, since a uniform condition never diverges. On Maxwell this removes the `SSY` instruction, the `NOP` NAK emits after every exec-latency op, and turns the arm-exit `SYNC` into a plain branch that the jump-threading pass can fold.
+- Runs NAK's existing jump-threading and fall-through pass on pre-Volta shaders too: the CFG rewriter learns about `Sync`/`Brk`/`Cont` edges, trivial-block threading skips non-`Bra` terminators, and the pass iterates to a fixed point and always performs fall-through conversion.
+
+### Packaging
+- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-2` across 1 commit, each adding its patch to `source` and `sha256sums`.
+
+---
+
 ## [1:26.3.2-6] - 2026-12-15
 
 ### Pre-Turing Vertex UBO Constant-Bank Promotion (`0022`)
