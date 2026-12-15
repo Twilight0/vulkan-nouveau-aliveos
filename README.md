@@ -8,6 +8,14 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 - **NAK `SM20`/`SM21` Shader Emission (`0001`):**
   - Fermi `SM20`/`SM21` instruction encoding (`encode_sm20_shader`), 8-instruction 64-byte block packing without Kepler software scheduling words, and `SM20` legalization/lowering fixes.
+- **Vertex UBO Constant-Bank Promotion (`0022`):**
+  - On pre-Turing GPUs, promotes vertex-shader UBO descriptors with at least 16 UBO loads into the hardware constant bank, amortizing the per-draw descriptor push and avoiding global UBO load latency.
+- **Page-Aligned Image VAs (`0021`):**
+  - Aligns image-plane VAs to the device bind alignment and binds the aligned ZCULL range, fixing `vkBindImageMemory()` `VK_ERROR_UNKNOWN` on depth/stencil images at 1600x900 and similar sizes.
+- **Robust Bounded UBO Load Vectorization (`0020`):**
+  - Defers bounded constant-load lowering until after NIR load/store vectorization and adds the bounded intrinsic to the vectorizer. On SM50 the resulting vector load is lowered with one predicate/branch instead of one per scalar component; `vk-vs-heavy` robust vertex shader falls from 1500 to 543 instructions and reaches non-robust throughput.
+- **NAK Literal Constant Promotion (`0019`):**
+  - Promotes 32-bit literals that cannot be encoded in the inline immediate field to the driver constant bank (`c[1]`), removing the `MOV32I` materialization from every consumer on SM50+ encodings. The pool is deduplicated and bounded by the cbuf offset range, with the old path as fallback.
 - **NVK `0x9097` 3D & `0x9039` M2MF Copy (`0001`–`0002`):**
   - Lowers the `nvk_physical_device` chipset gate to `FERMI_A` (guarded by `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1`), adapts `0x9097` 3D state and `SPH`, and implements `NV9039` (`M2MF`) buffer/image copies.
 - **Bound Descriptors & `0x90c0` Fermi Compute (`0002`–`0003`):**

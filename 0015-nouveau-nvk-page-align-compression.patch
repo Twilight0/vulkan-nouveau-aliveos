@@ -1,4 +1,33 @@
 diff -ruN a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+index c035c47..7a7e732 100644
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -195,11 +195,19 @@ nvk_AllocateMemory(VkDevice device,
+          pinned_to_vram = true;
+          pte_kind = image->planes[0].nil.compressed_pte_kind;
+          tile_mode = image->planes[0].nil.tile_mode;
+-         /* Align to 2MiB if size is >= 2MiB, otherwise align to 64KiB. */
+-         if (pAllocateInfo->allocationSize >= (1ULL << 21))
++         /* Align to 2MiB if size is >= 2MiB.  Below that, align to the
++          * kernel's compressed page so the 128K page on GM10x can be
++          * selected instead of falling back to an uncompressed 4K page.
++          */
++         if (pAllocateInfo->allocationSize >= (1ULL << 21)) {
+             alignment = (1ULL << 21);
+-         else
++         } else {
++            const uint32_t comp_page_shift = pdev->nvkmd->comp_page_shift;
++
+             alignment = (1ULL << 16);
++            if (comp_page_shift && comp_page_shift < 32)
++               alignment = MAX2(alignment, 1U << comp_page_shift);
++         }
+       }
+    }
+ 
+diff --git a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
+index 84962ba..ae7e04f 100644
 --- a/src/nouveau/vulkan/nvk_image.c
 +++ b/src/nouveau/vulkan/nvk_image.c
 @@ -13,6 +13,7 @@
@@ -9,7 +38,7 @@ diff -ruN a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
  #include "vk_android.h"
  #include "vk_enum_to_str.h"
  #include "vk_format.h"
-@@ -1190,6 +1191,27 @@
+@@ -1209,6 +1210,27 @@ nvk_image_init(struct nvk_device *dev,
                                    image->image_align_B);
     }
  
@@ -37,7 +66,7 @@ diff -ruN a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
     return VK_SUCCESS;
  }
  
-@@ -1389,15 +1411,15 @@
+@@ -1408,15 +1430,15 @@ nvk_get_image_memory_requirements(struct nvk_device *dev,
              dedicated->prefersDedicatedAllocation = true;
              dedicated->requiresDedicatedAllocation = true;
           } else if (image->can_compress) {
@@ -60,29 +89,3 @@ diff -ruN a/src/nouveau/vulkan/nvk_image.c b/src/nouveau/vulkan/nvk_image.c
           } else {
              dedicated->prefersDedicatedAllocation = false;
              dedicated->requiresDedicatedAllocation = false;
-diff -ruN a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
---- a/src/nouveau/vulkan/nvk_device_memory.c
-+++ b/src/nouveau/vulkan/nvk_device_memory.c
-@@ -195,11 +195,19 @@
-          pinned_to_vram = true;
-          pte_kind = image->planes[0].nil.compressed_pte_kind;
-          tile_mode = image->planes[0].nil.tile_mode;
--         /* Align to 2MiB if size is >= 2MiB, otherwise align to 64KiB. */
--         if (pAllocateInfo->allocationSize >= (1ULL << 21))
-+         /* Align to 2MiB if size is >= 2MiB.  Below that, align to the
-+          * kernel's compressed page so the 128K page on GM10x can be
-+          * selected instead of falling back to an uncompressed 4K page.
-+          */
-+         if (pAllocateInfo->allocationSize >= (1ULL << 21)) {
-             alignment = (1ULL << 21);
--         else
-+         } else {
-+            const uint32_t comp_page_shift = pdev->nvkmd->comp_page_shift;
-+
-             alignment = (1ULL << 16);
-+            if (comp_page_shift && comp_page_shift < 32)
-+               alignment = MAX2(alignment, 1U << comp_page_shift);
-+         }
-       }
-    }
- 

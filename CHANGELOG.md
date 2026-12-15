@@ -4,6 +4,73 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-6] - 2026-12-15
+
+### Pre-Turing Vertex UBO Constant-Bank Promotion (`0022`)
+- `0022-nouveau-nvk-cbuf-promote-vertex-ubo.patch`: on pre-Turing GPUs, promote vertex-shader UBO descriptors to the hardware constant bank when the shader performs at least 16 UBO loads. This amortizes the per-draw descriptor push and replaces global UBO loads with constant-cache loads.
+- `vk-vs-heavy64 16 1048576 300 1` improves from `111.4` to `246.0` fps (non-robust `113.0` -> `247.7` fps) with the readback hash unchanged. `vk-stress64` and `vk-draw-storm64` are unchanged because their vertex shaders stay below the threshold.
+
+### Packaging
+- `pkgrel` bump (`1:26.3.2-5` -> `1:26.3.2-6`), with `0022` added to `source` and `sha256sums`.
+
+---
+
+## [1:26.3.2-5] - 2026-12-15
+
+### Page-Aligned Image VAs and ZCULL Bind Range (`0021`)
+- `0021-nouveau-nvk-page-align-image-va.patch`: align image-plane VAs to the device bind alignment and bind the aligned ZCULL range. nouveau UVMM rejects ranges that are not page-aligned, and depth/stencil planes at 1600x900 end at `0x9c620`, causing `VK_ERROR_UNKNOWN` from `vkBindImageMemory()`.
+- Fixes the existing `vk-stress64` and `vk-draw-storm64` crashes at `vkBindImageMemory()`; the full synthetic suite now runs without `vulkan error -13`.
+
+### Packaging
+- `pkgrel` bump (`1:26.3.2-4` -> `1:26.3.2-5`), with `0021` added to `source` and `sha256sums`.
+
+---
+
+## [1:26.3.2-4] - 2026-12-15
+
+### Robust Bounded UBO Load Vectorization (`0020`)
+- `0020-nouveau-nvk-nak-vectorize-bounded-ubo-loads.patch`: defer `load_global_constant_bounded` lowering until after `nir_opt_load_store_vectorize()`, teach the vectorizer about bounded constant loads, and lower the resulting vector after vectorization. On SM50 the bounded load is emitted as one branch/zero-phi per vector instead of one branch per scalar.
+- `vk-vs-heavy64 16 1048576 40 1` (CoD2-style robust vertex shader): vertex instructions `1500` -> `543`, FPS `37.7` -> `111.2` (non-robust `124` instructions / `113.1` FPS). Readback hash `5f9eb3fedcef8383` is unchanged.
+- Existing NVK synthetic hashes remain unchanged (`vertex`, `texture_bc1`, `texture_bc3`, `texture_bc1_mip`, `dynamic`, `dynamic_load`).
+
+### Packaging
+- `pkgrel` bump (`1:26.3.2-3` -> `1:26.3.2-4`), with `0020` added to `source` and `sha256sums`.
+
+---
+
+## [1:26.3.2-3] - 2026-12-15
+
+### NAK Literal Constants in the Driver Constant Bank (`0019`)
+- `0019-nouveau-nak-promote-literals-to-constant-bank.patch`: NAK's legalizer materialized 32-bit literals that cannot be encoded in the 20-bit inline immediate field with `MOV32I`. Promote them to the shader-data constant bank (`c[1]`) using `CBufRef` sources. The pool is deduplicated by value, appended after any NIR constant data at the device cbuf alignment, and bounded by the 64 KiB cbuf offset range; when the range is exhausted, the old materialization path is used.
+- Covers the IEEE-754 overflow paths (`copy_alu_src_if_f20_overflow()` / `copy_alu_src_if_i20_overflow()`) and the third `FFMA`/`IMAD` operand. 64-bit sources and SM20/SM32 encodings keep the old path.
+- Shader data is reserved in the cbuf map (index 1) when the shader has driver constant data or any literal that NAK can promote, so NAK can append literals without taking a cbuf slot away from shaders that do not need it. `NVK_DEBUG=no_cbuf` disables promotion.
+- Measured on GM108 (940M, 3 SMs) with the synthetic `vk-stress` workload at 1600x900: UBO shader `1019` -> `519` instructions and `173` -> `332` fps; 8-layer UBO `25.9` -> `59.8` fps; pure-ALU shader `1506` -> `1006` instructions and `141` -> `182` fps. Readback hashes match the unpatched driver; a compute SSBO test matches CPU `fmaf` exactly.
+
+### Packaging
+- `pkgrel` bump (`1:26.3.2-2` -> `1:26.3.2-3`), with `0019` added to `source` and `sha256sums`.
+
+---
+
+## [1:26.3.2-2] - 2026-12-15
+
+### ZCULL Storage Outside the Compressed Image PTE Kind (`0018`)
+- `0018-nouveau-nvk-zcull-comp-page.patch`: a ZCULL-eligible depth image carries a per-image ZCULL plane in the same BO as the compressed image. The plane was inheriting the image's compressed PTE kind/page. Align it to the kernel's compressed page and map it through a second VA with `pte_kind = 0`; the image plane stays compressed, the ZCULL storage is uncompressed, and the extra VA is freed with the image.
+- Validated on GM108 with a Lutris/Proton/DXVK game: NVK was selected via `VK_DRIVER_FILES`, and the kernel log showed no `zcull`, `fault`, `PGRAPH`, or `channel` messages after the install.
+
+### Packaging
+- `pkgrel` set to `1:26.3.2-2`, with `0018` added to `source` and `sha256sums`.
+
+---
+
+## [1:26.3.2-1] - 2026-12-15
+
+### Mesa `26.3.2` Rebase
+- Rebased the `vulkan-nouveau-aliveos` patch queue (`0001`–`0017`) onto Mesa `26.3.2`.
+- Updated `PKGBUILD` to `pkgver=26.3.2`, refreshed the patch and source checksums, and updated `.SRCINFO`.
+- All patches apply with `patch -Np1 --fuzz=0` onto `mesa-26.3.2.tar.xz`.
+
+---
+
 ## [1:26.3.1-11] - 2026-12-13
 
 ### Maxwell 1 Compression & Wayland Presentation (`0013`–`0017`)

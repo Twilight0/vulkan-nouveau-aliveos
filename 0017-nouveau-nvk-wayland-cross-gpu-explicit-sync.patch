@@ -3,9 +3,11 @@
 # then main_device, then the first sampling tranche.  same_gpu still selects
 # the no-blit buffer allocation; only the cross-GPU release timeline falls
 # back to implicit sync, which runs at the panel rate instead of stalling.
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index 492997c..bcb0798 100644
 --- a/src/vulkan/wsi/wsi_common_wayland.c
 +++ b/src/vulkan/wsi/wsi_common_wayland.c
-@@ -140,6 +140,7 @@
+@@ -140,6 +140,7 @@ struct wsi_wl_display {
  
     dev_t display_device_dev;
     bool same_gpu;
@@ -13,7 +15,7 @@
  
     clockid_t presentation_clock_id;
  
-@@ -261,7 +262,8 @@
+@@ -261,7 +262,8 @@ static bool
  wsi_wl_use_explicit_sync(struct wsi_wl_display *display, struct wsi_device *device)
  {
     return wsi_device_supports_explicit_sync(device) &&
@@ -23,7 +25,7 @@
  }
  
  enum wsi_wl_fmt_flag {
-@@ -1672,6 +1674,7 @@
+@@ -1672,6 +1674,7 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
  
     /* Default assumption */
     display->same_gpu = true;
@@ -31,7 +33,7 @@
  
     /* Get the default dma-buf feedback */
     if (display->wl_dmabuf && zwp_linux_dmabuf_v1_get_version(display->wl_dmabuf) >=
-@@ -1730,6 +1733,45 @@
+@@ -1730,6 +1733,45 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
                    minor(display->dmabuf_feedback.main_device) == wsi_wl->wsi->drm_info.primaryMinor);
                 display->display_device_dev = display->dmabuf_feedback.main_device;
              }
