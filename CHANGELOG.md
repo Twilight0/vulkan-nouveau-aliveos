@@ -10,8 +10,12 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 - `0023-nouveau-nak-elide-uniform-if-sync-and-thread-jumps.patch`: drops the `SSY`/`SYNC` reconvergence pair around an `if` whose arms NIR marks non-divergent, since a uniform condition never diverges. On Maxwell this removes the `SSY` instruction, the `NOP` NAK emits after every exec-latency op, and turns the arm-exit `SYNC` into a plain branch that the jump-threading pass can fold.
 - Runs NAK's existing jump-threading and fall-through pass on pre-Volta shaders too: the CFG rewriter learns about `Sync`/`Brk`/`Cont` edges, trivial-block threading skips non-`Bra` terminators, and the pass iterates to a fixed point and always performs fall-through conversion.
 
+### Post-RA GPR Copy Propagation (`0024`)
+- `0024-nouveau-nak-post-ra-mov-prop.patch`: adds `opt_mov_prop` after `lower_copy_swap`, which forwards scalar GPR copies and constant aliases within each basic block, drops self and no-op moves, and uses CFG liveness (including the implicit fragment and geometry output registers live at `Exit`) to delete moves whose destinations are dead.
+- Synthetic shaders on GM108, identical readback hashes: `vk-dense` 1257 -> 691 instructions, `vk-branch` 911 -> 485, `vk-dense2` 418 -> 258, `vk-loop` 157 -> 127.
+
 ### Packaging
-- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-2` across 1 commit, each adding its patch to `source` and `sha256sums`.
+- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-3` across 2 commits, each adding its patch to `source` and `sha256sums`.
 
 ---
 

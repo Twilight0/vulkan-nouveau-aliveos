@@ -6,6 +6,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 ## What Is Implemented
 
+- **Post-RA Copy Propagation (`0024`):**
+  - Adds `opt_mov_prop` after `lower_copy_swap`: forwards scalar GPR copies and constant aliases within each block, drops no-op moves, and deletes moves whose destinations are dead across the CFG.
 - **Uniform-If Reconvergence Elision (`0023`):**
   - Drops the pre-Volta `SSY`/`SYNC` pair around an `if` whose arms NIR marks non-divergent, and runs NAK's jump-threading and fall-through pass on pre-Volta shaders as well.
 - **NAK `SM20`/`SM21` Shader Emission (`0001`):**
