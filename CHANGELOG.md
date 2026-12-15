@@ -18,8 +18,12 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 - `0025-nouveau-nvk-zcull-conservative-depth-hints.patch`: backports upstream Mesa `6d4d60f1` ("nvk,nak: Use conservative depth hints for zcull", MR 46195). `layout(depth_less)` and `layout(depth_greater)` propagate from NIR through `nak_shader_info` into the `z_min_unbounded_enable` and `z_max_unbounded_enable` flags of `SET_ZCULL_BOUNDS`.
 - A fragment shader that writes `gl_FragDepth` with a known direction no longer marks both ZCULL bounds unbounded; only the bound it can actually move is.
 
+### Constant Copy CSE Before Scheduling (`0026`)
+- `0026-nouveau-nak-constant-copy-cse.patch`: `legalize()` gives every immediate that does not fit an instruction encoding its own copy. A shader that folds the same constant into many instructions presents the pre-RA list scheduler with hundreds of copies that it hoists to the top of the block, inflating the live register count and pushing the scheduler into its register-pressure mode. Identical unpredicated copies of an immediate within a block are merged so the scheduler sees one copy per constant.
+- Synthetic checks on GM108 (800x450, warm clocks), identical readback hashes: 500-FFMA dependent-chain shader 784 -> 999 FPS and 24 instead of 32 GPRs, `vk-dense` 263 -> 380 FPS, discard 8-layer 173 -> 238 FPS. A 24-light shader with few repeated constants is unchanged (1062 vs 1145 FPS is run-to-run noise at 32 GPRs).
+
 ### Packaging
-- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-4` across 3 commits, each adding its patch to `source` and `sha256sums`.
+- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-5` across 4 commits, each adding its patch to `source` and `sha256sums`.
 
 ---
 

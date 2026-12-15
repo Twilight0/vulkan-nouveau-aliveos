@@ -6,6 +6,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 ## What Is Implemented
 
+- **Constant Copy CSE (`0026`):**
+  - Merges identical immediate copies within a block before the pre-RA list scheduler runs, so it no longer hoists hundreds of copies, inflates live registers and serializes independent dependence chains.
 - **Conservative Depth Hints for ZCULL (`0025`):**
   - Backports upstream Mesa `6d4d60f1` (MR 46195): `layout(depth_less)` and `layout(depth_greater)` now reach `SET_ZCULL_BOUNDS`, so a depth-writing shader only unbounds the ZCULL bound it can actually move.
 - **Post-RA Copy Propagation (`0024`):**
