@@ -4,6 +4,15 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-1] - 2026-12-15
+
+### Mesa `26.3.2` Rebase
+- Rebased the `vulkan-nouveau-aliveos` patch queue (`0001`–`0017`) onto Mesa `26.3.2`.
+- Updated `PKGBUILD` to `pkgver=26.3.2`, refreshed the patch and source checksums, and updated `.SRCINFO`.
+- All patches apply with `patch -Np1 --fuzz=0` onto `mesa-26.3.2.tar.xz`.
+
+---
+
 ## [1:26.3.1-11] - 2026-12-13
 
 ### Maxwell 1 Compression & Wayland Presentation (`0013`–`0017`)
