@@ -4,6 +4,17 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-5] - 2026-12-15
+
+### Page-Aligned Image VAs and ZCULL Bind Range (`0021`)
+- `0021-nouveau-nvk-page-align-image-va.patch`: align image-plane VAs to the device bind alignment and bind the aligned ZCULL range. nouveau UVMM rejects ranges that are not page-aligned, and depth/stencil planes at 1600x900 end at `0x9c620`, causing `VK_ERROR_UNKNOWN` from `vkBindImageMemory()`.
+- Fixes the existing `vk-stress64` and `vk-draw-storm64` crashes at `vkBindImageMemory()`; the full synthetic suite now runs without `vulkan error -13`.
+
+### Packaging
+- `pkgrel` bump (`1:26.3.2-4` -> `1:26.3.2-5`), with `0021` added to `source` and `sha256sums`.
+
+---
+
 ## [1:26.3.2-4] - 2026-12-15
 
 ### Robust Bounded UBO Load Vectorization (`0020`)

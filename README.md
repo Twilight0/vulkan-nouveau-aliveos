@@ -8,6 +8,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 - **NAK `SM20`/`SM21` Shader Emission (`0001`):**
   - Fermi `SM20`/`SM21` instruction encoding (`encode_sm20_shader`), 8-instruction 64-byte block packing without Kepler software scheduling words, and `SM20` legalization/lowering fixes.
+- **Page-Aligned Image VAs (`0021`):**
+  - Aligns image-plane VAs to the device bind alignment and binds the aligned ZCULL range, fixing `vkBindImageMemory()` `VK_ERROR_UNKNOWN` on depth/stencil images at 1600x900 and similar sizes.
 - **Robust Bounded UBO Load Vectorization (`0020`):**
   - Defers bounded constant-load lowering until after NIR load/store vectorization and adds the bounded intrinsic to the vectorizer. On SM50 the resulting vector load is lowered with one predicate/branch instead of one per scalar component; `vk-vs-heavy` robust vertex shader falls from 1500 to 543 instructions and reaches non-robust throughput.
 - **NAK Literal Constant Promotion (`0019`):**
