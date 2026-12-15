@@ -6,6 +6,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 ## What Is Implemented
 
+- **NIR Dump and Replay (`0027`):**
+  - Adds a `nak-replay` build-tree executable that runs dumped NIR shaders through NAK offline, and a debug aid that writes each compiled shader's pre-NAK NIR to `/tmp/nvk-dump-nir` when that directory exists.
 - **Constant Copy CSE (`0026`):**
   - Merges identical immediate copies within a block before the pre-RA list scheduler runs, so it no longer hoists hundreds of copies, inflates live registers and serializes independent dependence chains.
 - **Conservative Depth Hints for ZCULL (`0025`):**

@@ -22,8 +22,12 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 - `0026-nouveau-nak-constant-copy-cse.patch`: `legalize()` gives every immediate that does not fit an instruction encoding its own copy. A shader that folds the same constant into many instructions presents the pre-RA list scheduler with hundreds of copies that it hoists to the top of the block, inflating the live register count and pushing the scheduler into its register-pressure mode. Identical unpredicated copies of an immediate within a block are merged so the scheduler sees one copy per constant.
 - Synthetic checks on GM108 (800x450, warm clocks), identical readback hashes: 500-FFMA dependent-chain shader 784 -> 999 FPS and 24 instead of 32 GPRs, `vk-dense` 263 -> 380 FPS, discard 8-layer 173 -> 238 FPS. A 24-light shader with few repeated constants is unchanged (1062 vs 1145 FPS is run-to-run noise at 32 GPRs).
 
+### NIR Dump and Replay Tooling (`0027`)
+- `0027-nouveau-nvk-nir-dump-and-replay.patch`: adds a `nak-replay` build-tree executable that reads NIR dumps and runs them through NAK offline.
+- Debug aid in `nvk_shader.c`: when the directory `/tmp/nvk-dump-nir` exists, the pre-NAK NIR of every compiled shader is written there (checked once per process, at most 4096 shaders). The dump header is read field by field so dumps from the 32-bit driver can be replayed, and NIR dumps are architecture-specific, so replay 32-bit dumps with a 32-bit build.
+
 ### Packaging
-- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-5` across 4 commits, each adding its patch to `source` and `sha256sums`.
+- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-6` across 5 commits, each adding its patch to `source` and `sha256sums`.
 
 ---
 
