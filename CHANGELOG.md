@@ -4,6 +4,17 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-2] - 2026-12-15
+
+### ZCULL Storage Outside the Compressed Image PTE Kind (`0018`)
+- `0018-nouveau-nvk-zcull-comp-page.patch`: a ZCULL-eligible depth image carries a per-image ZCULL plane in the same BO as the compressed image. The plane was inheriting the image's compressed PTE kind/page. Align it to the kernel's compressed page and map it through a second VA with `pte_kind = 0`; the image plane stays compressed, the ZCULL storage is uncompressed, and the extra VA is freed with the image.
+- Validated on GM108 with a Lutris/Proton/DXVK game: NVK was selected via `VK_DRIVER_FILES`, and the kernel log showed no `zcull`, `fault`, `PGRAPH`, or `channel` messages after the install.
+
+### Packaging
+- `pkgrel` set to `1:26.3.2-2`, with `0018` added to `source` and `sha256sums`.
+
+---
+
 ## [1:26.3.2-1] - 2026-12-15
 
 ### Mesa `26.3.2` Rebase

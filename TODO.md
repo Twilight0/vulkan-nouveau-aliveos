@@ -1451,6 +1451,8 @@ Tracked here rather than bundling a separate `mesa/` tree inside `nouveau-dkms`:
 - [x] **Wayland WSI Fixes for Hybrid / Optimus Systems** *(merged via PR #5)*
   - `0016-nvk-wayland-feedback-queue.patch`: move `zwp_linux_dmabuf_feedback_v1` proxy onto `display->queue` in `src/vulkan/wsi/wsi_common_wayland.c` so `main_device`/tranche feedback events are processed during the private-queue roundtrip.
   - `0017-nvk-wayland-cross-gpu-explicit-sync.patch`: fall back from Wayland explicit sync to implicit sync when the compositor's scanout/`main_device` differs from the client GPU to avoid cross-GPU release-timeline stalls.
+- [x] **ZCULL Storage Outside the Compressed Image PTE Kind (`0018`)**
+  - Align the per-image ZCULL plane to the kernel's compressed page and map it through a second `pte_kind=0` VA, keeping the depth image compressed. Validated in a DXVK game on GM108 with no kernel ZCULL/fault messages.
 - [x] **Mesa `26.3.2` Rebase**
   - Rebased the patch queue (`0001`–`0017`) onto Mesa `26.3.2`; all patches apply with `patch -Np1 --fuzz=0`.
 - [ ] **Optional Benchmark Tool (`vk-offscreen`)**
