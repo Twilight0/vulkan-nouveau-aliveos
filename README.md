@@ -8,6 +8,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 - **NAK `SM20`/`SM21` Shader Emission (`0001`):**
   - Fermi `SM20`/`SM21` instruction encoding (`encode_sm20_shader`), 8-instruction 64-byte block packing without Kepler software scheduling words, and `SM20` legalization/lowering fixes.
+- **Vertex UBO Constant-Bank Promotion (`0022`):**
+  - On pre-Turing GPUs, promotes vertex-shader UBO descriptors with at least 16 UBO loads into the hardware constant bank, amortizing the per-draw descriptor push and avoiding global UBO load latency.
 - **Page-Aligned Image VAs (`0021`):**
   - Aligns image-plane VAs to the device bind alignment and binds the aligned ZCULL range, fixing `vkBindImageMemory()` `VK_ERROR_UNKNOWN` on depth/stencil images at 1600x900 and similar sizes.
 - **Robust Bounded UBO Load Vectorization (`0020`):**

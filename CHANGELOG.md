@@ -4,6 +4,17 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-6] - 2026-12-15
+
+### Pre-Turing Vertex UBO Constant-Bank Promotion (`0022`)
+- `0022-nouveau-nvk-cbuf-promote-vertex-ubo.patch`: on pre-Turing GPUs, promote vertex-shader UBO descriptors to the hardware constant bank when the shader performs at least 16 UBO loads. This amortizes the per-draw descriptor push and replaces global UBO loads with constant-cache loads.
+- `vk-vs-heavy64 16 1048576 300 1` improves from `111.4` to `246.0` fps (non-robust `113.0` -> `247.7` fps) with the readback hash unchanged. `vk-stress64` and `vk-draw-storm64` are unchanged because their vertex shaders stay below the threshold.
+
+### Packaging
+- `pkgrel` bump (`1:26.3.2-5` -> `1:26.3.2-6`), with `0022` added to `source` and `sha256sums`.
+
+---
+
 ## [1:26.3.2-5] - 2026-12-15
 
 ### Page-Aligned Image VAs and ZCULL Bind Range (`0021`)
