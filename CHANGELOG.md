@@ -4,6 +4,19 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-3] - 2026-12-15
+
+### NAK Literal Constants in the Driver Constant Bank (`0019`)
+- `0019-nouveau-nak-promote-literals-to-constant-bank.patch`: NAK's legalizer materialized 32-bit literals that cannot be encoded in the 20-bit inline immediate field with `MOV32I`. Promote them to the shader-data constant bank (`c[1]`) using `CBufRef` sources. The pool is deduplicated by value, appended after any NIR constant data at the device cbuf alignment, and bounded by the 64 KiB cbuf offset range; when the range is exhausted, the old materialization path is used.
+- Covers the IEEE-754 overflow paths (`copy_alu_src_if_f20_overflow()` / `copy_alu_src_if_i20_overflow()`) and the third `FFMA`/`IMAD` operand. 64-bit sources and SM20/SM32 encodings keep the old path.
+- Shader data is reserved in the cbuf map (index 1) when the shader has driver constant data or any literal that NAK can promote, so NAK can append literals without taking a cbuf slot away from shaders that do not need it. `NVK_DEBUG=no_cbuf` disables promotion.
+- Measured on GM108 (940M, 3 SMs) with the synthetic `vk-stress` workload at 1600x900: UBO shader `1019` -> `519` instructions and `173` -> `332` fps; 8-layer UBO `25.9` -> `59.8` fps; pure-ALU shader `1506` -> `1006` instructions and `141` -> `182` fps. Readback hashes match the unpatched driver; a compute SSBO test matches CPU `fmaf` exactly.
+
+### Packaging
+- `pkgrel` bump (`1:26.3.2-2` -> `1:26.3.2-3`), with `0019` added to `source` and `sha256sums`.
+
+---
+
 ## [1:26.3.2-2] - 2026-12-15
 
 ### ZCULL Storage Outside the Compressed Image PTE Kind (`0018`)

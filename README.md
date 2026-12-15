@@ -8,6 +8,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 - **NAK `SM20`/`SM21` Shader Emission (`0001`):**
   - Fermi `SM20`/`SM21` instruction encoding (`encode_sm20_shader`), 8-instruction 64-byte block packing without Kepler software scheduling words, and `SM20` legalization/lowering fixes.
+- **NAK Literal Constant Promotion (`0019`):**
+  - Promotes 32-bit literals that cannot be encoded in the inline immediate field to the driver constant bank (`c[1]`), removing the `MOV32I` materialization from every consumer on SM50+ encodings. The pool is deduplicated and bounded by the cbuf offset range, with the old path as fallback.
 - **NVK `0x9097` 3D & `0x9039` M2MF Copy (`0001`–`0002`):**
   - Lowers the `nvk_physical_device` chipset gate to `FERMI_A` (guarded by `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1`), adapts `0x9097` 3D state and `SPH`, and implements `NV9039` (`M2MF`) buffer/image copies.
 - **Bound Descriptors & `0x90c0` Fermi Compute (`0002`–`0003`):**
