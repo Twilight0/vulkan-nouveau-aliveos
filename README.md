@@ -6,6 +6,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 ## What Is Implemented
 
+- **NAK Pass Gating by Generation (`0031`):**
+  - Runs the newer NAK passes only on Maxwell 1 and newer, where they were measured; Fermi and Kepler keep their tested pipeline.
 - **ZCULL Maximum Region Width (`0030`):**
   - Clamps the programmed ZCULL region to 16384 pixels wide so very wide depth images no longer ask the hardware for 16416 and trip `INVALID_VALUE`.
 - **ZCULL Across Transfer Writes (`0029`):**
