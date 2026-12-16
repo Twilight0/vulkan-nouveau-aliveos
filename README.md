@@ -6,6 +6,8 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 ## What Is Implemented
 
+- **ZCULL Maximum Region Width (`0030`):**
+  - Clamps the programmed ZCULL region to 16384 pixels wide so very wide depth images no longer ask the hardware for 16416 and trip `INVALID_VALUE`.
 - **ZCULL Across Transfer Writes (`0029`):**
   - Depth images with transfer-destination usage get a ZCULL plane, and transfers into depth are followed by an internal pass that discards stale summaries, so later passes no longer cull against gone depth values.
 - **NIR Dump and Replay (`0027`):**
