@@ -48,20 +48,21 @@ correctness)
 	for s in $SEEDS; do
 		probe D32on-$s  "$ICD" D32 1 ""    -c $N $s
 		probe D32off-$s "$ICD" D32 1 "$OFF" -c $N $s
-		probe D24on-$s  "$ICD" D24 1 ""    $N $s
-		probe D24off-$s "$ICD" D24 1 "$OFF" $N $s
-		printf 'seed %s: D32 rows=%s model_ok=%s mismatch=%s on-vs-off=%s | D24 rows=%s on-vs-off=%s\n' $s \
+		probe D24on-$s  "$ICD" D24 1 ""    -c $N $s
+		probe D24off-$s "$ICD" D24 1 "$OFF" -c $N $s
+		printf 'seed %s: D32 rows=%s model_ok=%s mismatch=%s on-vs-off=%s | D24 rows=%s model_ok=%s mismatch=%s on-vs-off=%s\n' $s \
 			"$(rows D32on-$s | wc -l)" "$(count 'model ok' D32on-$s)" "$(count 'MODEL MISMATCH' D32on-$s)" "$(hd D32on-$s D32off-$s)" \
-			"$(rows D24on-$s | wc -l)" "$(hd D24on-$s D24off-$s)"
+			"$(rows D24on-$s | wc -l)" "$(count 'model ok' D24on-$s)" "$(count 'MODEL MISMATCH' D24on-$s)" "$(hd D24on-$s D24off-$s)"
 	done
 	echo "== $ICD: no transfer writes, ZCULL on vs off"
 	for s in $SEEDS; do
 		probe pD32on-$s  "$ICD" D32 0 ""    -c $N $s
 		probe pD32off-$s "$ICD" D32 0 "$OFF" -c $N $s
-		probe pD24on-$s  "$ICD" D24 0 ""    $N $s
-		probe pD24off-$s "$ICD" D24 0 "$OFF" $N $s
-		printf 'seed %s: D32 model_ok=%s mismatch=%s on-vs-off=%s | D24 on-vs-off=%s\n' $s \
-			"$(count 'model ok' pD32on-$s)" "$(count 'MODEL MISMATCH' pD32on-$s)" "$(hd pD32on-$s pD32off-$s)" "$(hd pD24on-$s pD24off-$s)"
+		probe pD24on-$s  "$ICD" D24 0 ""    -c $N $s
+		probe pD24off-$s "$ICD" D24 0 "$OFF" -c $N $s
+		printf 'seed %s: D32 model_ok=%s mismatch=%s on-vs-off=%s | D24 model_ok=%s mismatch=%s on-vs-off=%s\n' $s \
+			"$(count 'model ok' pD32on-$s)" "$(count 'MODEL MISMATCH' pD32on-$s)" "$(hd pD32on-$s pD32off-$s)" \
+			"$(count 'model ok' pD24on-$s)" "$(count 'MODEL MISMATCH' pD24on-$s)" "$(hd pD24on-$s pD24off-$s)"
 	done
 	;;
 wide)
