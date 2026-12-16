@@ -16,34 +16,34 @@
 # the CPU path).  Ungate EXT_host_image_copy/hostImageCopy and the
 # Vulkan 1.4 version report for MAXWELL_A+.
 #
-# Verified on GM108: vulkaninfo reports 1.4.363 + EXT_host_image_copy;
-# host round-trip and GPU copy-readback of a pattern image are
-# byte-exact; vk_texfmt and vk_gamefill regressions pass.
-#
-# Also ungates shaderOutputLayer for MAXWELL_A: Mesa's internal
-# meta-blit VS writes gl_Layer, which spirv_to_nir rejects in the
-# vertex stage without the ShaderLayer capability (mapped from
-# shaderOutputLayer).  This broke vk_meta blit pipeline creation on
-# GM108 (DXVK presenter/blit pipelines failed with
-# VK_ERROR_UNKNOWN) independent of the 1.4 enablement.
-#
-# Also ungates VK_EXT_device_generated_commands (features
-# deviceGeneratedCommands/dynamicGeneratedPipelineLayout) for
-# MAXWELL_A: the implementation is software preprocess dispatches
-# whose QMDs already come from the device QMD heap workaround for
-# pre-MAXWELL_COMPUTE_B (see nvk_cmd_buffer_alloc_qmd).  Verified
-# with a minimal generated-draw test on GM108 (preprocess +
-# execute renders correctly).  MultiDrawIndirectCount stays
+# Also ungates VK_EXT_device_generated_commands for MAXWELL_A: the
+# implementation is software preprocess dispatches whose QMDs already
+# come from the device QMD heap workaround for pre-MAXWELL_COMPUTE_B
+# (see nvk_cmd_buffer_alloc_qmd).  Verified with a minimal
+# generated-draw test on GM108.  MultiDrawIndirectCount stays
 # Turing-gated.
 #
-# Known limitation: shaderOutputLayer is ungated so meta shaders
-# compile, but GM107 hardware does not route VS-written layer
-# (RT_ARRAY_INDEX) to the rasterizer - fragments with a VS Layer
-# write are discarded (verified with a layered-render test for
-# both immediate and push-constant layer values).  Layer writes
-# from GS are unaffected.  This matches the upstream MAXWELL_B
-# gate being hardware-based; the ungate only avoids hard
-# spirv_to_nir failures in vk_meta pipelines on GM108.
+# Also ungates shaderOutputLayer for MAXWELL_A and emulates VS layer
+# output with an injected geometry shader (vk_pipeline.c, gated by
+# vk_device.emulate_vs_layer_with_gs which NVK sets pre-Maxwell-B):
+# GM107 hardware does not route the VS RT_ARRAY_INDEX attribute to
+# the rasterizer (fragments are discarded; GS-written layer works,
+# and SPH/AST encoding was verified correct), so VS Layer writes are
+# renamed to a user varying and forwarded by a generated GS that
+# writes gl_Layer.  Without this, Mesa's meta-blit VS (which writes
+# gl_Layer) fails spirv_to_nir on the ShaderLayer capability, and
+# with it alone the CoD2 cutscene renders black.
+#
+# Verified on GM108: vulkaninfo reports 1.4.363 + EXT_host_image_copy
+# + EXT_device_generated_commands; host round-trip and GPU
+# copy-readback of a pattern image are byte-exact; generated draw
+# renders correctly; VS-written gl_Layer lands in the correct layer
+# (layered-render test) as does GS-written; vk_texfmt and vk_gamefill
+# regressions pass; full series applies --fuzz=0 on pristine Mesa
+# 26.3.2.
+#
+# All gates are by engine class (MAXWELL_A/TURING_A), not device IDs:
+# GM107/GM108 (B097) share the same paths.
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -75,12 +75,6 @@
@@ -675,3 +675,345 @@
                                         pCopyImageToImageInfo->pRegions + r);
        if (result != VK_SUCCESS)
           return result;
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c
+@@ -50,6 +50,7 @@
+       return result;
+ 
+    dev->meta.use_gs_for_layer = pdev->info.cls_eng3d < MAXWELL_B;
++   dev->vk.emulate_vs_layer_with_gs = pdev->info.cls_eng3d < MAXWELL_B;
+    dev->meta.use_rect_list_pipeline = true;
+    dev->meta.cmd_bind_map_buffer = nvk_cmd_bind_map_buffer;
+    dev->meta.max_bind_map_buffer_size_B = 64 * 1024; /* TODO */
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -144,6 +144,11 @@
+    /** Shader vtable for VK_EXT_shader_object and common pipelines */
+    const struct vk_device_shader_ops *shader_ops;
+ 
++   /** Emulate VS-written gl_Layer with an injected geometry shader.
++    * Set by drivers whose hardware does not route the vertex
++    * RT_ARRAY_INDEX attribute to the rasterizer (pre-Maxwell-B NVK). */
++   bool emulate_vs_layer_with_gs;
++
+    /** Acceleration structure build vtable for common BVH building. */
+    const struct vk_acceleration_structure_build_ops *as_build_ops;
+ 
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -40,6 +40,8 @@
+ #include "vk_shader_module.h"
+ #include "vk_util.h"
+ 
++#include "nir_builder.h"
++#include "util/ralloc.h"
+ #include "nir_serialize.h"
+ #include "nir.h"
+ 
+@@ -2018,6 +2020,292 @@
+    .get_shader = vk_graphics_pipeline_get_shader,
+ };
+ 
++static bool
++vk_vs_layer_gs_topology(VkPrimitiveTopology topology, unsigned *vertices_in,
++                        enum mesa_prim *input_primitive,
++                        enum mesa_prim *output_primitive)
++{
++   switch (topology) {
++   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
++      *vertices_in = 1;
++      *input_primitive = MESA_PRIM_POINTS;
++      *output_primitive = MESA_PRIM_POINTS;
++      return true;
++   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
++      *vertices_in = 2;
++      *input_primitive = MESA_PRIM_LINES;
++      *output_primitive = MESA_PRIM_LINE_STRIP;
++      return true;
++   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
++      *vertices_in = 2;
++      *input_primitive = MESA_PRIM_LINE_STRIP;
++      *output_primitive = MESA_PRIM_LINE_STRIP;
++      return true;
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
++      *vertices_in = 3;
++      *input_primitive = MESA_PRIM_TRIANGLES;
++      *output_primitive = MESA_PRIM_TRIANGLE_STRIP;
++      return true;
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
++      *vertices_in = 3;
++      *input_primitive = MESA_PRIM_TRIANGLE_STRIP;
++      *output_primitive = MESA_PRIM_TRIANGLE_STRIP;
++      return true;
++   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
++      *vertices_in = 3;
++      *input_primitive = MESA_PRIM_TRIANGLE_FAN;
++      *output_primitive = MESA_PRIM_TRIANGLE_STRIP;
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Some hardware (pre-Maxwell-B) does not route the vertex shader's
++ * RT_ARRAY_INDEX attribute to the rasterizer, so fragments from a
++ * VS that writes gl_Layer are discarded.  Emulate the VS layer
++ * output with an injected geometry shader that forwards all VS
++ * outputs and writes gl_Layer from the VS's layer varying. */
++static VkResult
++vk_graphics_pipeline_emulate_vs_layer(
++   struct vk_device *device,
++   struct vk_graphics_pipeline_compile_info *compile_info,
++   VkPrimitiveTopology topology)
++{
++   if (!device->emulate_vs_layer_with_gs)
++      return VK_SUCCESS;
++
++   unsigned vertices_in;
++   enum mesa_prim input_primitive, output_primitive;
++   if (!vk_vs_layer_gs_topology(topology, &vertices_in,
++                                &input_primitive, &output_primitive))
++      return VK_SUCCESS;
++
++   if (compile_info->stage_count >= ARRAY_SIZE(compile_info->stages))
++      return VK_SUCCESS;
++
++   struct vk_pipeline_stage *vs_stage = NULL;
++   for (uint32_t i = 0; i < compile_info->stage_count; i++) {
++      switch (compile_info->stages[i].stage) {
++      case MESA_SHADER_VERTEX:
++         vs_stage = &compile_info->stages[i];
++         break;
++      case MESA_SHADER_GEOMETRY:
++      case MESA_SHADER_TESS_CTRL:
++      case MESA_SHADER_TESS_EVAL:
++         /* GS emulation with tessellation or an existing GS is out of
++          * scope; keep the driver's current behavior. */
++         return VK_SUCCESS;
++      default:
++         break;
++      }
++   }
++   if (vs_stage == NULL || vs_stage->precomp == NULL)
++      return VK_SUCCESS;
++
++   const struct vk_device_shader_ops *ops = device->shader_ops;
++   struct vk_pipeline_precomp_shader *vs_precomp = vs_stage->precomp;
++   const struct nir_shader_compiler_options *nir_options =
++      ops->get_nir_options(device->physical, MESA_SHADER_VERTEX,
++                           &vs_precomp->rs);
++   nir_shader *vs_nir = vk_pipeline_precomp_shader_get_nir(vs_precomp,
++                                                           nir_options);
++   if (vs_nir == NULL)
++      return VK_SUCCESS;
++
++   nir_variable *layer_var = NULL;
++   nir_foreach_variable_with_modes(var, vs_nir, nir_var_shader_out) {
++      if (var->data.location == VARYING_SLOT_LAYER) {
++         layer_var = var;
++         break;
++      }
++   }
++   if (layer_var == NULL) {
++      ralloc_free(vs_nir);
++      return VK_SUCCESS;
++   }
++
++   /* Clone the VS, snapshot each output's original data, and rename
++    * every output to a sequential user varying (position included,
++    * mirroring vk_meta_draw_rects' GS path).  The GS reads those
++    * user varyings as arrays and restores the original locations,
++    * writing gl_Layer itself. */
++   nir_shader *vs_clone = nir_shader_clone(NULL, vs_nir);
++   ralloc_free(vs_nir);
++   if (vs_clone == NULL)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   struct vs_out_snapshot {
++      nir_variable *clone_var;
++      const char *name;
++      const struct glsl_type *type;
++      nir_variable_data orig_data;
++   };
++   struct vs_out_snapshot outs[128];
++   unsigned out_count = 0;
++   unsigned slot = 0;
++   nir_foreach_variable_with_modes(var, vs_clone, nir_var_shader_out) {
++      if (out_count >= ARRAY_SIZE(outs)) {
++         ralloc_free(vs_clone);
++         return VK_SUCCESS; /* too many outputs to forward */
++      }
++      outs[out_count] = (struct vs_out_snapshot) {
++         .clone_var = var, .name = var->name, .type = var->type,
++         .orig_data = var->data,
++      };
++      /* Rename to sequential VARYING_SLOT_VARn slots, mirroring
++       * vk_meta_draw_rects' use_gs path. */
++      var->data.location = VARYING_SLOT_VAR0 + slot;
++      var->data.driver_location = VARYING_SLOT_VAR0 + slot;
++      slot += MAX2(1, (glsl_get_vector_elements(var->type) + 3) / 4);
++      out_count++;
++   }
++   if (out_count == 0) {
++      ralloc_free(vs_clone);
++      return VK_SUCCESS;
++   }
++
++   /* Build the forwarding GS. */
++   nir_builder gs_build =
++      nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, NULL,
++                                     "vk-emulated-layer-gs");
++   nir_builder *b = &gs_build;
++
++   struct gs_pair {
++      nir_variable *in_var;
++      nir_variable *out_var;
++      uint8_t write_mask;
++   };
++   struct gs_pair pairs[128];
++   unsigned pair_count = 0;
++   nir_variable *layer_in = NULL;
++   nir_foreach_variable_with_modes(var, vs_clone, nir_var_shader_out) {
++      unsigned idx = 0;
++      while (idx < out_count && outs[idx].clone_var != var)
++         idx++;
++      assert(idx < out_count);
++      nir_variable *in_var =
++         nir_variable_create(b->shader, nir_var_shader_in,
++                             glsl_array_type(var->type, vertices_in, 0),
++                             var->name);
++      in_var->data = var->data;
++      in_var->data.mode = nir_var_shader_in;
++      in_var->data.driver_location = 0;
++      nir_variable *out_var =
++         nir_variable_create(b->shader, nir_var_shader_out, outs[idx].type,
++                             outs[idx].name);
++      out_var->data = outs[idx].orig_data;
++      out_var->data.mode = nir_var_shader_out;
++      out_var->data.driver_location = 0;
++      if (outs[idx].orig_data.location == VARYING_SLOT_LAYER)
++         layer_in = in_var;
++      pairs[pair_count++] = (struct gs_pair) {
++         .in_var = in_var,
++         .out_var = out_var,
++         .write_mask = (uint8_t)BITFIELD_MASK(glsl_get_vector_elements(var->type)),
++      };
++   }
++   assert(layer_in != NULL);
++
++   nir_variable *layer_out =
++      nir_variable_create(b->shader, nir_var_shader_out, glsl_int_type(),
++                          "gl_Layer");
++   layer_out->data.location = VARYING_SLOT_LAYER;
++
++   for (unsigned v = 0; v < vertices_in; v++) {
++      for (unsigned p = 0; p < pair_count; p++) {
++         nir_deref_instr *in_deref =
++            nir_build_deref_array_imm(b, nir_build_deref_var(b, pairs[p].in_var), v);
++         nir_store_var(b, pairs[p].out_var, nir_load_deref(b, in_deref),
++                       pairs[p].write_mask);
++      }
++      nir_deref_instr *layer_deref =
++         nir_build_deref_array_imm(b, nir_build_deref_var(b, layer_in), v);
++      nir_store_var(b, layer_out, nir_load_deref(b, layer_deref), 1);
++      nir_emit_vertex(b);
++   }
++   nir_end_primitive(b);
++
++   struct shader_info *gs_info = &b->shader->info;
++   gs_info->gs.input_primitive = input_primitive;
++   gs_info->gs.output_primitive = output_primitive;
++   gs_info->gs.vertices_in = vertices_in;
++   gs_info->gs.vertices_out = vertices_in;
++   gs_info->gs.invocations = 1;
++   gs_info->gs.active_stream_mask = 1;
++
++   nir_shader *gs_nir = b->shader;
++
++   /* Precomp objects for the transformed VS and the GS.  Neither goes
++    * into the shared cache: their keys are derived from the VS key so
++    * they cannot collide with untransformed entries. */
++   blake3_hash vs_key, gs_key;
++   memcpy(vs_key, vs_precomp->cache_key, sizeof(vs_key));
++   ((unsigned char *)vs_key)[0] ^= 0xE1;
++   memcpy(gs_key, vs_precomp->cache_key, sizeof(gs_key));
++   ((unsigned char *)gs_key)[0] ^= 0x6E;
++
++   struct vk_pipeline_precomp_shader *new_vs_precomp =
++      vk_pipeline_precomp_shader_create(device, vs_key, sizeof(vs_key),
++                                        &vs_precomp->rs, vs_clone,
++                                        vs_precomp->embedded_sampler_count,
++                                        vs_precomp->embedded_samplers);
++   ralloc_free(vs_clone);
++   if (new_vs_precomp == NULL) {
++      ralloc_free(gs_nir);
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   struct vk_pipeline_precomp_shader *gs_precomp =
++      vk_pipeline_precomp_shader_create(device, gs_key, sizeof(gs_key),
++                                        &vs_precomp->rs, gs_nir, 0, NULL);
++   ralloc_free(gs_nir);
++   if (gs_precomp == NULL) {
++      vk_pipeline_precomp_shader_unref(device, new_vs_precomp);
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   /* Swap in the transformed VS precomp. */
++   vk_pipeline_precomp_shader_unref(device, vs_stage->precomp);
++   vs_stage->precomp = new_vs_precomp;
++   memcpy(vs_stage->precomp_key, vs_key, sizeof(vs_stage->precomp_key));
++
++   /* Insert the GS stage in sorted order. */
++   uint32_t insert_at = compile_info->stage_count;
++   for (uint32_t i = 0; i < compile_info->stage_count; i++) {
++      if (compile_info->stages[i].stage > MESA_SHADER_GEOMETRY) {
++         insert_at = i;
++         break;
++      }
++   }
++
++   /* The GS joins the partition that contains the insertion point;
++    * shift later partition boundaries to keep it covered. */
++   uint32_t owner_part = 0;
++   for (uint32_t i = 0; i < compile_info->part_count; i++) {
++      if (insert_at >= compile_info->partition[i])
++         owner_part = i;
++   }
++   for (uint32_t i = 1; i <= compile_info->part_count; i++) {
++      if (compile_info->partition[i] >= insert_at)
++         compile_info->partition[i]++;
++   }
++   compile_info->part_stages[owner_part] |=
++      mesa_to_vk_shader_stage(MESA_SHADER_GEOMETRY);
++   memmove(&compile_info->stages[insert_at + 1], &compile_info->stages[insert_at],
++           (compile_info->stage_count - insert_at) * sizeof(*compile_info->stages));
++   struct vk_pipeline_stage *gs_stage = &compile_info->stages[insert_at];
++   memset(gs_stage, 0, sizeof(*gs_stage));
++   gs_stage->stage = MESA_SHADER_GEOMETRY;
++   gs_stage->precomp = gs_precomp;
++   memcpy(gs_stage->precomp_key, gs_key, sizeof(gs_stage->precomp_key));
++   compile_info->stage_count++;
++   for (uint32_t i = 0; i < compile_info->stage_count; i++)
++      compile_info->stage_to_index[compile_info->stages[i].stage] = i;
++
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ vk_create_graphics_pipeline(struct vk_device *device,
+                             struct vk_pipeline_cache *cache,
+@@ -2151,6 +2439,13 @@
+          stage_feedbacks[stage].duration += stage_end - stage_start;
+       }
+ 
++      if (!is_library) {
++         result = vk_graphics_pipeline_emulate_vs_layer(
++            device, &compile_info, (VkPrimitiveTopology)state_tmp.ia->primitive_topology);
++         if (result != VK_SUCCESS)
++            goto fail_stages;
++      }
++
+       result = vk_graphics_pipeline_compile_shaders(device, cache,
+                                                     pipeline_flags,
+                                                     pipeline_layout,
