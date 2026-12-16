@@ -118,6 +118,7 @@ int main(int argc, char **argv)
 	const uint32_t texmode = argc > 5 ? strtoul(argv[5], NULL, 0) : 0;
 	const uint32_t frames = 60;
 	const uint32_t perpass = argc > 9 ? strtoul(argv[9], NULL, 0) : 64;
+	const uint32_t transfers = argc > 13 ? strtoul(argv[13], NULL, 0) : 0;
 	const uint32_t mix = argc > 10 ? strtoul(argv[10], NULL, 0) : 0;
 
 	VkApplicationInfo app = {
@@ -172,7 +173,8 @@ int main(int argc, char **argv)
 	const uint32_t stencil = argc > 8 ? strtoul(argv[8], NULL, 0) : 0;
 	VkFormat dfmt = stencil ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT;
 	VkImage depth = make_image(dfmt, w, h,
-				   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+				   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+				   (transfers ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0));
 	VkImageView cv = view(color, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
 	VkImageView dv = view(depth, dfmt, VK_IMAGE_ASPECT_DEPTH_BIT);
 
@@ -371,9 +373,10 @@ int main(int argc, char **argv)
 		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
 		.commandBufferCount = 1,
 	};
-	VkCommandBuffer cmd;
+	enum { RING = 4 };
+	VkCommandBuffer cmds[RING];
+	VkFence fences[RING];
 	VkFenceCreateInfo fc = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-	VkFence fence;
 	VkCommandBufferBeginInfo cbb = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	VkBufferCreateInfo bci = {
 		.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -387,8 +390,10 @@ int main(int argc, char **argv)
 
 	CHECK(vkCreateCommandPool(dev, &pci, NULL, &pool));
 	cai.commandPool = pool;
-	CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
-	CHECK(vkCreateFence(dev, &fc, NULL, &fence));
+	cai.commandBufferCount = RING;
+	CHECK(vkAllocateCommandBuffers(dev, &cai, cmds));
+	for (int i = 0; i < RING; i++)
+		CHECK(vkCreateFence(dev, &fc, NULL, &fences[i]));
 	CHECK(vkCreateBuffer(dev, &bci, NULL, &rb));
 	vkGetBufferMemoryRequirements(dev, rb, &req);
 	mai.allocationSize = req.size;
@@ -397,6 +402,29 @@ int main(int argc, char **argv)
 	CHECK(vkBindBufferMemory(dev, rb, rmem, 0));
 	uint8_t *rmap;
 	CHECK(vkMapMemory(dev, rmem, 0, VK_WHOLE_SIZE, 0, (void **)&rmap));
+
+	/* Transfer source for the invalidation benchmark: a small full-of-
+	 * 1.0-depth host buffer copied into the depth image per transfer. */
+	VkBuffer srcbuf = VK_NULL_HANDLE;
+	if (transfers) {
+		VkBufferCreateInfo sbci = {
+			.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+			.size = 16 * 16 * 4,
+			.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		};
+		VkDeviceMemory smem;
+		CHECK(vkCreateBuffer(dev, &sbci, NULL, &srcbuf));
+		vkGetBufferMemoryRequirements(dev, srcbuf, &req);
+		mai.allocationSize = req.size;
+		mai.memoryTypeIndex = mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		CHECK(vkAllocateMemory(dev, &mai, NULL, &smem));
+		CHECK(vkBindBufferMemory(dev, srcbuf, smem, 0));
+		uint8_t *smap;
+		CHECK(vkMapMemory(dev, smem, 0, VK_WHOLE_SIZE, 0, (void **)&smap));
+		for (int i = 0; i < 16 * 16; i++)
+			((float *)smap)[i] = 0.25f;
+		vkUnmapMemory(dev, smem);
+	}
 
 	VkViewport vpd = { 0, 0, (float)w, (float)h, 0, 1 };
 	VkRect2D sc = { { 0, 0 }, { w, h } };
@@ -434,17 +462,36 @@ int main(int argc, char **argv)
 		.imageExtent = { 64, 1, 1 },
 	};
 	VkSubmitInfo sub = {
-		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd,
+		.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmds[0],
+	};
+	VkBufferImageCopy xfer = {
+		.bufferRowLength = 16, .bufferImageHeight = 16,
+		.imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
+		.imageOffset = { 0, 0, 0 },
+		.imageExtent = { 16, 16, 1 },
 	};
 
 	struct timespec t0, t1;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (uint32_t f = 0; f < frames; f++) {
+		VkCommandBuffer cmd = cmds[f & 3];
+		VkFence fence = fences[f & 3];
+		sub.pCommandBuffers = &cmds[f & 3];
+		if (f >= RING) {
+			CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+			CHECK(vkResetFences(dev, 1, &fence));
+			CHECK(vkResetCommandBuffer(cmd, 0));
+		}
 		CHECK(vkBeginCommandBuffer(cmd, &cbb));
 		barrier(cmd, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 		barrier(cmd, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
 		catt.loadOp = f == 0 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 		datt.loadOp = f == 0 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+		for (uint32_t t = 0; t < transfers; t++) {
+			barrier(cmd, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			vkCmdCopyBufferToImage(cmd, srcbuf, depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &xfer);
+			barrier(cmd, depth, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+		}
 		uint32_t d = 0;
 		VkRect2D tilesc = sc;
 		const uint32_t reps = argc > 7 ? strtoul(argv[7], NULL, 0) : 1;
@@ -497,10 +544,8 @@ int main(int argc, char **argv)
 		vkCmdCopyImageToBuffer(cmd, color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &cpy);
 		CHECK(vkEndCommandBuffer(cmd));
 		CHECK(vkQueueSubmit(queue, 1, &sub, fence));
-		CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
-		CHECK(vkResetFences(dev, 1, &fence));
-		CHECK(vkResetCommandBuffer(cmd, 0));
 	}
+	CHECK(vkWaitForFences(dev, RING, fences, VK_TRUE, UINT64_MAX));
 	clock_gettime(CLOCK_MONOTONIC, &t1);
 	double sec = t1.tv_sec - t0.tv_sec + 1e-9 * (t1.tv_nsec - t0.tv_nsec);
 
