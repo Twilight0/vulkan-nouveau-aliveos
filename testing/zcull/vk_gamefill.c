@@ -1,6 +1,11 @@
 /* vk_gamefill.c - deterministic stand-in for the CoD2 frame load.
  *
  *   vk_gamefill [width] [height] [alulayers] [draws] [texmode]
+ *               [npipes] [reps] [stencil] [perpass] [mix]
+ *
+ * npipes=reps=1, stencil=0, perpass=64, mix=0 is the plain load.
+ * mix=1 round-robins three different fragment pipelines (big ALU,
+ * small ALU, textured) plus a descriptor rebind on textured draws.
  *
  * A fullscreen depth-tested workload shaped like the captured game frames:
  * hundreds of draws of a long straight-line ALU fragment shader (FFMA
@@ -113,6 +118,7 @@ int main(int argc, char **argv)
 	const uint32_t texmode = argc > 5 ? strtoul(argv[5], NULL, 0) : 0;
 	const uint32_t frames = 60;
 	const uint32_t perpass = argc > 9 ? strtoul(argv[9], NULL, 0) : 64;
+	const uint32_t mix = argc > 10 ? strtoul(argv[10], NULL, 0) : 0;
 
 	VkApplicationInfo app = {
 		.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -175,7 +181,7 @@ int main(int argc, char **argv)
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
 	VkDescriptorPool dpool = VK_NULL_HANDLE;
 	VkDescriptorSet dset = VK_NULL_HANDLE;
-	if (texmode) {
+	if (texmode || mix) {
 		teximg = make_image(VK_FORMAT_R8G8B8A8_UNORM, 64, 64,
 				    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
 		texview = view(teximg, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -218,8 +224,8 @@ int main(int argc, char **argv)
 	VkPushConstantRange pc = { VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16 };
 	VkPipelineLayoutCreateInfo pli = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-		.setLayoutCount = texmode ? 1u : 0u,
-		.pSetLayouts = texmode ? &dsl : NULL,
+		.setLayoutCount = (texmode || mix) ? 1u : 0u,
+		.pSetLayouts = (texmode || mix) ? &dsl : NULL,
 		.pushConstantRangeCount = 1,
 		.pPushConstantRanges = &pc,
 	};
@@ -321,6 +327,38 @@ int main(int argc, char **argv)
 	for (uint32_t i = 0; i < 8; i++)
 		CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, NULL, &pipelines[i]));
 
+	/* mix: three *different* fragment shaders (big ALU, small ALU,
+	 * textured) on one shared layout, round-robined per draw.  This is
+	 * the state-change load the game applies (155 different FS bound
+	 * hundreds of times per frame), which identical-clone pipelines
+	 * cannot reproduce.  All three shaders are ROP-hidden on ALU, so a
+	 * mix FPS below the single-pipeline rate is pure switch cost. */
+	VkPipeline mixpipes[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+	if (mix) {
+		static const unsigned char *const fragsrc[3] = {
+			vk_gamefill_frag_big_spv, vk_gamefill_frag_small_spv,
+			vk_gamefill_frag_tex_spv,
+		};
+		static const unsigned fraglen[3] = {
+			vk_gamefill_frag_big_spv_len, vk_gamefill_frag_small_spv_len,
+			vk_gamefill_frag_tex_spv_len,
+		};
+		for (int k = 0; k < 3; k++) {
+			VkShaderModuleCreateInfo fmc = {
+				.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+				.codeSize = fraglen[k],
+				.pCode = (const uint32_t *)fragsrc[k],
+			};
+			VkShaderModule fmm;
+			CHECK(vkCreateShaderModule(dev, &fmc, NULL, &fmm));
+			VkPipelineShaderStageCreateInfo stm[2] = { st[0], st[1] };
+			stm[1].module = fmm;
+			VkGraphicsPipelineCreateInfo gpm = gp;
+			gpm.pStages = stm;
+			CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpm, NULL, &mixpipes[k]));
+		}
+	}
+
 	VkCommandPoolCreateInfo pci = {
 		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
 		.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -414,7 +452,7 @@ int main(int argc, char **argv)
 		datt.loadOp = (f == 0 && pg == 0) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 		vkCmdBeginRendering(cmd, &rinfo);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[0]);
-		if (texmode)
+		if (texmode || mix)
 			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, NULL);
 		vkCmdSetViewport(cmd, 0, 1, &vpd);
 		if (reps > 1) {
@@ -433,7 +471,14 @@ int main(int argc, char **argv)
 			}
 			float push[4] = { (float)d, (float)f, 0.5f, 1.0f };
 			vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, push);
-			if (npipes > 1 && (d & 3) == 0)
+			if (mix) {
+				/* Different shader every draw; rebind the
+				 * descriptor set whenever the textured
+				 * pipeline comes back around. */
+				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mixpipes[d % 3]);
+				if (d % 3 == 2)
+					vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, NULL);
+			} else if (npipes > 1 && (d & 3) == 0)
 				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[(d >> 2) & 7]);
 			vkCmdDraw(cmd, 3, 1, 0, 0);
 		}
