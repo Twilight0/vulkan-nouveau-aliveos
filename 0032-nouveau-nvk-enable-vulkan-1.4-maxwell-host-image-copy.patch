@@ -44,6 +44,24 @@
 #
 # All gates are by engine class (MAXWELL_A/TURING_A), not device IDs:
 # GM107/GM108 (B097) share the same paths.
+
+# Also ungates shaderOutputViewportIndex and
+# VK_EXT_shader_viewport_index_layer for MAXWELL_A: VS-written
+# gl_ViewportIndex is likewise not routed on GM107, so the same GS
+# emulation forwards it (verified: fragments land in the
+# shader-selected viewport, GS-written viewport index also works).
+#
+# The emulation rewrites shader_keys after transforming the stages
+# (vk_graphics_pipeline_compute_shader_keys): keys are computed from
+# the original precomp_keys before emulation runs, and the inserted
+# GS stage otherwise keeps an all-zero key, causing disk-cache
+# collisions between emulated pipelines.  The GS precomp key also
+# folds in the primitive topology.
+#
+# SET_RT_LAYER control selection in nvk_shader.c is restricted to
+# geometry/mesh shaders: a vertex shader writing RT_ARRAY_INDEX must
+# use V_SELECTS_LAYER instead of GEOMETRY_SHADER_SELECTS_LAYER.
+
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -75,12 +75,6 @@
@@ -77,11 +95,22 @@
        .EXT_image_2d_view_of_3d = true,
        .EXT_image_robustness = true,
        .EXT_image_sliced_view_of_3d = true,
-@@ -466,7 +460,7 @@
+@@ -308,7 +302,7 @@
+       .EXT_shader_replicated_composites = true,
+       .EXT_shader_subgroup_ballot = true,
+       .EXT_shader_subgroup_vote = true,
+-      .EXT_shader_viewport_index_layer = info->cls_eng3d >= MAXWELL_B,
++      .EXT_shader_viewport_index_layer = info->cls_eng3d >= MAXWELL_A,
+       .EXT_shader_uniform_buffer_unsized_array = true,
+       .EXT_subgroup_size_control = true,
+ #ifdef NVK_USE_WSI_PLATFORM
+@@ -465,8 +459,8 @@
+       .vulkanMemoryModel = info->cls_eng3d >= MAXWELL_A,
        .vulkanMemoryModelDeviceScope = info->cls_eng3d >= MAXWELL_A,
        .vulkanMemoryModelAvailabilityVisibilityChains = info->cls_eng3d >= MAXWELL_A,
-       .shaderOutputViewportIndex = info->cls_eng3d >= MAXWELL_B,
+-      .shaderOutputViewportIndex = info->cls_eng3d >= MAXWELL_B,
 -      .shaderOutputLayer = info->cls_eng3d >= MAXWELL_B,
++      .shaderOutputViewportIndex = info->cls_eng3d >= MAXWELL_A,
 +      .shaderOutputLayer = info->cls_eng3d >= MAXWELL_A,
        .subgroupBroadcastDynamicId = true,
  
@@ -729,7 +758,149 @@
  #include "nir_serialize.h"
  #include "nir.h"
  
-@@ -2018,6 +2020,292 @@
+@@ -1320,6 +1322,75 @@
+    VkShaderStageFlags part_stages[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
+ };
+ 
++/* Recompute every stage's shader_key from the current precomp_keys,
++ * partitions and part_stages.  Called when the compile info is first
++ * built and again after pipeline transformations (e.g. VS-layer GS
++ * emulation) that rewrite precomp_keys or insert stages. */
++static void
++vk_graphics_pipeline_compute_shader_keys(struct vk_graphics_pipeline_compile_info *info,
++                                         struct vk_device *device,
++                                         struct vk_pipeline_layout *pipeline_layout,
++                                         VkPipelineCreateFlags2KHR pipeline_flags)
++{
++   struct mesa_blake3 blake3_ctx;
++   _mesa_blake3_init(&blake3_ctx);
++   for (uint32_t i = 0; i < info->set_layout_count; i++) {
++      if (info->set_layouts[i] != NULL) {
++         _mesa_blake3_update(&blake3_ctx, info->set_layouts[i]->blake3,
++                             sizeof(info->set_layouts[i]->blake3));
++      }
++   }
++   if (pipeline_layout != NULL) {
++      _mesa_blake3_update(&blake3_ctx, &pipeline_layout->push_ranges,
++                          sizeof(pipeline_layout->push_ranges[0]) *
++                          pipeline_layout->push_range_count);
++   }
++   blake3_hash layout_blake3;
++   _mesa_blake3_final(&blake3_ctx, layout_blake3);
++
++   const struct vk_device_shader_ops *ops = device->shader_ops;
++   for (uint32_t p = 0; p < info->part_count; p++) {
++      /* Don't try to re-compile any fast-link shaders */
++      if (!info->optimize && info->stages[info->partition[p]].shader != NULL)
++         continue;
++
++      _mesa_blake3_init(&blake3_ctx);
++
++      for (uint32_t i = info->partition[p]; i < info->partition[p + 1]; i++) {
++         const struct vk_pipeline_stage *stage = &info->stages[i];
++
++         _mesa_blake3_update(&blake3_ctx, stage->precomp_key,
++                             sizeof(stage->precomp_key));
++
++         VkShaderCreateFlagsEXT shader_flags =
++            vk_pipeline_to_shader_flags(pipeline_flags, stage->stage,
++                                        pipeline_layout);
++         _mesa_blake3_update(&blake3_ctx, &shader_flags, sizeof(shader_flags));
++      }
++
++      blake3_hash state_blake3;
++      ops->hash_state(device->physical, info->state,
++                      &device->enabled_features, info->part_stages[p],
++                      state_blake3);
++
++      _mesa_blake3_update(&blake3_ctx, state_blake3, sizeof(state_blake3));
++      _mesa_blake3_update(&blake3_ctx, layout_blake3, sizeof(layout_blake3));
++
++      blake3_hash linked_blake3;
++      _mesa_blake3_final(&blake3_ctx, linked_blake3);
++
++      for (uint32_t i = info->partition[p]; i < info->partition[p + 1]; i++) {
++         struct vk_pipeline_stage *stage = &info->stages[i];
++
++         /* Make the per-stage key unique by hashing in the stage */
++         _mesa_blake3_init(&blake3_ctx);
++         _mesa_blake3_update(&blake3_ctx, &stage->stage, sizeof(stage->stage));
++         _mesa_blake3_update(&blake3_ctx, linked_blake3, sizeof(linked_blake3));
++         _mesa_blake3_final(&blake3_ctx, stage->shader_key);
++      }
++   }
++}
++
+ /* Compute all the state necessary for compilation, this includes precomp
+  * shader hashes, final shader hashes and all the state necessary.
+  */
+@@ -1552,63 +1623,8 @@
+       }
+    }
+ 
+-   struct mesa_blake3 blake3_ctx;
+-   _mesa_blake3_init(&blake3_ctx);
+-   for (uint32_t i = 0; i < info->set_layout_count; i++) {
+-      if (info->set_layouts[i] != NULL) {
+-         _mesa_blake3_update(&blake3_ctx, info->set_layouts[i]->blake3,
+-                             sizeof(info->set_layouts[i]->blake3));
+-      }
+-   }
+-   if (pipeline_layout != NULL) {
+-      _mesa_blake3_update(&blake3_ctx, &pipeline_layout->push_ranges,
+-                          sizeof(pipeline_layout->push_ranges[0]) *
+-                          pipeline_layout->push_range_count);
+-   }
+-   blake3_hash layout_blake3;
+-   _mesa_blake3_final(&blake3_ctx, layout_blake3);
+-
+-   const struct vk_device_shader_ops *ops = device->shader_ops;
+-   for (uint32_t p = 0; p < info->part_count; p++) {
+-      /* Don't try to re-compile any fast-link shaders */
+-      if (!info->optimize && info->stages[info->partition[p]].shader != NULL)
+-         continue;
+-
+-      _mesa_blake3_init(&blake3_ctx);
+-
+-      for (uint32_t i = info->partition[p]; i < info->partition[p + 1]; i++) {
+-         const struct vk_pipeline_stage *stage = &info->stages[i];
+-
+-         _mesa_blake3_update(&blake3_ctx, stage->precomp_key,
+-                             sizeof(stage->precomp_key));
+-
+-         VkShaderCreateFlagsEXT shader_flags =
+-            vk_pipeline_to_shader_flags(pipeline_flags, stage->stage,
+-                                        pipeline_layout);
+-         _mesa_blake3_update(&blake3_ctx, &shader_flags, sizeof(shader_flags));
+-      }
+-
+-      blake3_hash state_blake3;
+-      ops->hash_state(device->physical, info->state,
+-                      &device->enabled_features, info->part_stages[p],
+-                      state_blake3);
+-
+-      _mesa_blake3_update(&blake3_ctx, state_blake3, sizeof(state_blake3));
+-      _mesa_blake3_update(&blake3_ctx, layout_blake3, sizeof(layout_blake3));
+-
+-      blake3_hash linked_blake3;
+-      _mesa_blake3_final(&blake3_ctx, linked_blake3);
+-
+-      for (uint32_t i = info->partition[p]; i < info->partition[p + 1]; i++) {
+-         struct vk_pipeline_stage *stage = &info->stages[i];
+-
+-         /* Make the per-stage key unique by hashing in the stage */
+-         _mesa_blake3_init(&blake3_ctx);
+-         _mesa_blake3_update(&blake3_ctx, &stage->stage, sizeof(stage->stage));
+-         _mesa_blake3_update(&blake3_ctx, linked_blake3, sizeof(linked_blake3));
+-         _mesa_blake3_final(&blake3_ctx, stage->shader_key);
+-      }
+-   }
++   vk_graphics_pipeline_compute_shader_keys(info, device, pipeline_layout,
++                                                    pipeline_flags);
+ }
+ 
+ static void
+@@ -2018,6 +2034,362 @@
     .get_shader = vk_graphics_pipeline_get_shader,
  };
  
@@ -783,6 +954,8 @@
 +vk_graphics_pipeline_emulate_vs_layer(
 +   struct vk_device *device,
 +   struct vk_graphics_pipeline_compile_info *compile_info,
++   struct vk_pipeline_layout *pipeline_layout,
++   VkPipelineCreateFlags2KHR pipeline_flags,
 +   VkPrimitiveTopology topology)
 +{
 +   if (!device->emulate_vs_layer_with_gs)
@@ -826,14 +999,14 @@
 +   if (vs_nir == NULL)
 +      return VK_SUCCESS;
 +
-+   nir_variable *layer_var = NULL;
++   nir_variable *layer_var = NULL, *viewport_var = NULL;
 +   nir_foreach_variable_with_modes(var, vs_nir, nir_var_shader_out) {
-+      if (var->data.location == VARYING_SLOT_LAYER) {
++      if (var->data.location == VARYING_SLOT_LAYER)
 +         layer_var = var;
-+         break;
-+      }
++      else if (var->data.location == VARYING_SLOT_VIEWPORT)
++         viewport_var = var;
 +   }
-+   if (layer_var == NULL) {
++   if (layer_var == NULL && viewport_var == NULL) {
 +      ralloc_free(vs_nir);
 +      return VK_SUCCESS;
 +   }
@@ -856,7 +1029,6 @@
 +   };
 +   struct vs_out_snapshot outs[128];
 +   unsigned out_count = 0;
-+   unsigned slot = 0;
 +   nir_foreach_variable_with_modes(var, vs_clone, nir_var_shader_out) {
 +      if (out_count >= ARRAY_SIZE(outs)) {
 +         ralloc_free(vs_clone);
@@ -866,16 +1038,37 @@
 +         .clone_var = var, .name = var->name, .type = var->type,
 +         .orig_data = var->data,
 +      };
-+      /* Rename to sequential VARYING_SLOT_VARn slots, mirroring
-+       * vk_meta_draw_rects' use_gs path. */
-+      var->data.location = VARYING_SLOT_VAR0 + slot;
-+      var->data.driver_location = VARYING_SLOT_VAR0 + slot;
-+      slot += MAX2(1, (glsl_get_vector_elements(var->type) + 3) / 4);
 +      out_count++;
 +   }
 +   if (out_count == 0) {
 +      ralloc_free(vs_clone);
 +      return VK_SUCCESS;
++   }
++
++   /* Rename outputs to sequential VARYING_SLOT_VARn slots, position
++    * first at VAR0 (mirroring vk_meta_draw_rects' use_gs path:
++    * GS position inputs are matched first). */
++   {
++      unsigned slot = 0;
++      nir_variable *pos_var = NULL;
++      nir_foreach_variable_with_modes(var, vs_clone, nir_var_shader_out) {
++         if (var->data.location == VARYING_SLOT_POS) {
++            pos_var = var;
++            break;
++         }
++      }
++      if (pos_var != NULL) {
++         pos_var->data.location = VARYING_SLOT_VAR0 + slot;
++         pos_var->data.driver_location = VARYING_SLOT_VAR0 + slot;
++         slot += MAX2(1, (glsl_get_vector_elements(pos_var->type) + 3) / 4);
++      }
++      nir_foreach_variable_with_modes(var, vs_clone, nir_var_shader_out) {
++         if (var == pos_var)
++            continue;
++         var->data.location = VARYING_SLOT_VAR0 + slot;
++         var->data.driver_location = VARYING_SLOT_VAR0 + slot;
++         slot += MAX2(1, (glsl_get_vector_elements(var->type) + 3) / 4);
++      }
 +   }
 +
 +   /* Build the forwarding GS. */
@@ -891,16 +1084,21 @@
 +   };
 +   struct gs_pair pairs[128];
 +   unsigned pair_count = 0;
-+   nir_variable *layer_in = NULL;
++   nir_variable *layer_in = NULL, *viewport_in = NULL;
 +   nir_foreach_variable_with_modes(var, vs_clone, nir_var_shader_out) {
 +      unsigned idx = 0;
 +      while (idx < out_count && outs[idx].clone_var != var)
 +         idx++;
 +      assert(idx < out_count);
++      /* Neutral name: GS input matching is by location, and naming
++       * an input .gl_Position/gl_Layer makes lowering assign it the
++       * built-in slot instead of the renamed VS output slot. */
++      char in_name[32];
++      snprintf(in_name, sizeof(in_name), "emu_in_%u", pair_count);
 +      nir_variable *in_var =
 +         nir_variable_create(b->shader, nir_var_shader_in,
 +                             glsl_array_type(var->type, vertices_in, 0),
-+                             var->name);
++                             in_name);
 +      in_var->data = var->data;
 +      in_var->data.mode = nir_var_shader_in;
 +      in_var->data.driver_location = 0;
@@ -912,18 +1110,28 @@
 +      out_var->data.driver_location = 0;
 +      if (outs[idx].orig_data.location == VARYING_SLOT_LAYER)
 +         layer_in = in_var;
++      else if (outs[idx].orig_data.location == VARYING_SLOT_VIEWPORT)
++         viewport_in = in_var;
 +      pairs[pair_count++] = (struct gs_pair) {
 +         .in_var = in_var,
 +         .out_var = out_var,
 +         .write_mask = (uint8_t)BITFIELD_MASK(glsl_get_vector_elements(var->type)),
 +      };
 +   }
-+   assert(layer_in != NULL);
 +
-+   nir_variable *layer_out =
-+      nir_variable_create(b->shader, nir_var_shader_out, glsl_int_type(),
-+                          "gl_Layer");
-+   layer_out->data.location = VARYING_SLOT_LAYER;
++   nir_variable *layer_out = NULL;
++   if (layer_in != NULL) {
++      layer_out = nir_variable_create(b->shader, nir_var_shader_out,
++                                      glsl_int_type(), "gl_Layer");
++      layer_out->data.location = VARYING_SLOT_LAYER;
++   }
++
++   nir_variable *viewport_out = NULL;
++   if (viewport_in != NULL) {
++      viewport_out = nir_variable_create(b->shader, nir_var_shader_out,
++                                         glsl_int_type(), "gl_ViewportIndex");
++      viewport_out->data.location = VARYING_SLOT_VIEWPORT;
++   }
 +
 +   for (unsigned v = 0; v < vertices_in; v++) {
 +      for (unsigned p = 0; p < pair_count; p++) {
@@ -932,9 +1140,16 @@
 +         nir_store_var(b, pairs[p].out_var, nir_load_deref(b, in_deref),
 +                       pairs[p].write_mask);
 +      }
-+      nir_deref_instr *layer_deref =
-+         nir_build_deref_array_imm(b, nir_build_deref_var(b, layer_in), v);
-+      nir_store_var(b, layer_out, nir_load_deref(b, layer_deref), 1);
++      if (layer_in != NULL) {
++         nir_deref_instr *layer_deref =
++            nir_build_deref_array_imm(b, nir_build_deref_var(b, layer_in), v);
++         nir_store_var(b, layer_out, nir_load_deref(b, layer_deref), 1);
++      }
++      if (viewport_in != NULL) {
++         nir_deref_instr *vp_deref =
++            nir_build_deref_array_imm(b, nir_build_deref_var(b, viewport_in), v);
++         nir_store_var(b, viewport_out, nir_load_deref(b, vp_deref), 1);
++      }
 +      nir_emit_vertex(b);
 +   }
 +   nir_end_primitive(b);
@@ -955,8 +1170,21 @@
 +   blake3_hash vs_key, gs_key;
 +   memcpy(vs_key, vs_precomp->cache_key, sizeof(vs_key));
 +   ((unsigned char *)vs_key)[0] ^= 0xE1;
-+   memcpy(gs_key, vs_precomp->cache_key, sizeof(gs_key));
-+   ((unsigned char *)gs_key)[0] ^= 0x6E;
++   /* The GS body also depends on the primitive topology, so fold it
++    * into the GS key derivation. */
++   {
++      struct mesa_blake3 gs_ctx;
++      _mesa_blake3_init(&gs_ctx);
++      _mesa_blake3_update(&gs_ctx, vs_precomp->cache_key,
++                          sizeof(vs_precomp->cache_key));
++      const unsigned char gs_salt = 0x6E;
++      _mesa_blake3_update(&gs_ctx, &gs_salt, sizeof(gs_salt));
++      _mesa_blake3_update(&gs_ctx, &topology, sizeof(topology));
++      _mesa_blake3_update(&gs_ctx, &vertices_in, sizeof(vertices_in));
++      _mesa_blake3_update(&gs_ctx, &input_primitive, sizeof(input_primitive));
++      _mesa_blake3_update(&gs_ctx, &output_primitive, sizeof(output_primitive));
++      _mesa_blake3_final(&gs_ctx, gs_key);
++   }
 +
 +   struct vk_pipeline_precomp_shader *new_vs_precomp =
 +      vk_pipeline_precomp_shader_create(device, vs_key, sizeof(vs_key),
@@ -976,6 +1204,12 @@
 +   if (gs_precomp == NULL) {
 +      vk_pipeline_precomp_shader_unref(device, new_vs_precomp);
 +      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++
++   /* The transformed VS must be recompiled under its new key. */
++   if (vs_stage->shader != NULL) {
++      vk_shader_unref(device, vs_stage->shader);
++      vs_stage->shader = NULL;
 +   }
 +
 +   /* Swap in the transformed VS precomp. */
@@ -1016,19 +1250,27 @@
 +   for (uint32_t i = 0; i < compile_info->stage_count; i++)
 +      compile_info->stage_to_index[compile_info->stages[i].stage] = i;
 +
++   /* shader_keys were computed from the pre-transform precomp_keys;
++    * recompute them so the transformed VS and the inserted GS do
++    * not collide with untransformed cache entries (the GS stage
++    * otherwise keeps an all-zero key). */
++   vk_graphics_pipeline_compute_shader_keys(compile_info, device,
++                                            pipeline_layout, pipeline_flags);
++
 +   return VK_SUCCESS;
 +}
 +
  static VkResult
  vk_create_graphics_pipeline(struct vk_device *device,
                              struct vk_pipeline_cache *cache,
-@@ -2151,6 +2439,13 @@
+@@ -2151,6 +2523,14 @@
           stage_feedbacks[stage].duration += stage_end - stage_start;
        }
  
 +      if (!is_library) {
 +         result = vk_graphics_pipeline_emulate_vs_layer(
-+            device, &compile_info, (VkPrimitiveTopology)state_tmp.ia->primitive_topology);
++            device, &compile_info, pipeline_layout, pipeline_flags,
++            (VkPrimitiveTopology)state_tmp.ia->primitive_topology);
 +         if (result != VK_SUCCESS)
 +            goto fail_stages;
 +      }
@@ -1036,3 +1278,22 @@
        result = vk_graphics_pipeline_compile_shaders(device, cache,
                                                      pipeline_flags,
                                                      pipeline_layout,
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -1116,9 +1116,15 @@
+        shader->info.stage != MESA_SHADER_TESS_CTRL) {
+       max_dw_count += 8;
+ 
++      /* Only GS/mesh shaders steer layer selection to their output;
++       * a vertex shader writing RT_ARRAY_INDEX must use
++       * V_SELECTS_LAYER or the rasterizer reads the (absent) GS
++       * output on pre-Maxwell-B hardware. */
+       P_IMMD(p, NV9097, SET_RT_LAYER, {
+          .v       = 0,
+-         .control = shader->info.vtg.writes_layer ?
++         .control = (shader->info.stage == MESA_SHADER_GEOMETRY ||
++                     shader->info.stage == MESA_SHADER_MESH) &&
++                    shader->info.vtg.writes_layer ?
+                     CONTROL_GEOMETRY_SHADER_SELECTS_LAYER :
+                     CONTROL_V_SELECTS_LAYER,
+       });
