@@ -118,7 +118,7 @@
  
  #include "vk_format.h"
  
-@@ -89,8 +92,360 @@
+@@ -89,8 +92,379 @@
     nvkmd_mem_unmap(plane->host_mem->mem, 0);
  }
  
@@ -203,6 +203,7 @@
 +      }
 +   }
 +   if (mem_type < 0) {
++      nvk_DestroyBuffer(nvk_device_to_handle(dev), staging->buffer, NULL);
 +      staging->buffer = VK_NULL_HANDLE;
 +      return VK_ERROR_FEATURE_NOT_PRESENT;
 +   }
@@ -212,19 +213,34 @@
 +   };
 +   result = nvk_AllocateMemory(nvk_device_to_handle(dev), &mai, NULL,
 +                               &staging->memory);
-+   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      nvk_DestroyBuffer(nvk_device_to_handle(dev), staging->buffer, NULL);
++      staging->buffer = VK_NULL_HANDLE;
 +      return result;
++   }
 +
 +   result = dev->vk.dispatch_table.BindBufferMemory(nvk_device_to_handle(dev), staging->buffer,
 +                                 staging->memory, 0);
-+   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      nvk_FreeMemory(nvk_device_to_handle(dev), staging->memory, NULL);
++      staging->memory = VK_NULL_HANDLE;
++      nvk_DestroyBuffer(nvk_device_to_handle(dev), staging->buffer, NULL);
++      staging->buffer = VK_NULL_HANDLE;
 +      return result;
++   }
 +
 +   VkMemoryMapInfoKHR mi = {
 +      VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, NULL, 0, staging->memory, 0,
 +      VK_WHOLE_SIZE,
 +   };
-+   return nvk_MapMemory2KHR(nvk_device_to_handle(dev), &mi, &staging->ptr);
++   result = nvk_MapMemory2KHR(nvk_device_to_handle(dev), &mi, &staging->ptr);
++   if (result != VK_SUCCESS) {
++      nvk_FreeMemory(nvk_device_to_handle(dev), staging->memory, NULL);
++      staging->memory = VK_NULL_HANDLE;
++      nvk_DestroyBuffer(nvk_device_to_handle(dev), staging->buffer, NULL);
++      staging->buffer = VK_NULL_HANDLE;
++   }
++   return result;
 +}
 +
 +static void
@@ -287,7 +303,10 @@
 +   VkCommandBufferBeginInfo bi = {
 +      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, 0, NULL,
 +   };
-+   return nvk_BeginCommandBuffer(*cmd_out, &bi);
++   result = nvk_BeginCommandBuffer(*cmd_out, &bi);
++   if (result != VK_SUCCESS)
++      nvk_DestroyCommandPool(nvk_device_to_handle(dev), *pool_out, NULL);
++   return result;
 +}
 +
 +static void
@@ -480,7 +499,7 @@
                           const VkMemoryToImageCopyEXT *info,
                           bool use_memcpy)
  {
-@@ -122,6 +477,10 @@
+@@ -122,6 +496,10 @@
     const struct nil_image_level *dst_level =
        &dst_plane->nil.levels[dst_miplevel];
  
@@ -491,7 +510,7 @@
     const void *src_ptr = info->pHostPointer;
  
     void *dst_ptr;
-@@ -188,6 +547,7 @@
+@@ -188,6 +566,7 @@
  nvk_CopyMemoryToImageEXT(VkDevice _device,
                           const VkCopyMemoryToImageInfoEXT *info)
  {
@@ -499,7 +518,7 @@
     VK_FROM_HANDLE(nvk_image, dst_image, info->dstImage);
  
     VkResult result = VK_SUCCESS;
-@@ -206,8 +566,8 @@
+@@ -206,8 +585,8 @@
        VK_HOST_IMAGE_COPY_MEMCPY_EXT;
  
     for (unsigned r = 0; r < info->regionCount; r++) {
@@ -510,7 +529,7 @@
        if (result != VK_SUCCESS)
           return result;
     }
-@@ -216,7 +576,9 @@
+@@ -216,7 +595,9 @@
  }
  
  static VkResult
@@ -521,7 +540,7 @@
                           const VkImageToMemoryCopyEXT *info,
                           bool use_memcpy)
  {
-@@ -248,6 +610,10 @@
+@@ -248,6 +629,10 @@
     const struct nil_image_level *src_level =
        &src_plane->nil.levels[src_miplevel];
  
@@ -532,7 +551,7 @@
     void *dst_ptr = info->pHostPointer;
  
     const void *src_ptr;
-@@ -314,6 +680,7 @@
+@@ -314,6 +699,7 @@
  nvk_CopyImageToMemoryEXT(VkDevice _device,
                           const VkCopyImageToMemoryInfoEXT *info)
  {
@@ -540,7 +559,7 @@
     VK_FROM_HANDLE(nvk_image, image, info->srcImage);
  
     VkResult result = VK_SUCCESS;
-@@ -322,8 +689,8 @@
+@@ -322,8 +708,8 @@
        VK_HOST_IMAGE_COPY_MEMCPY_EXT;
  
     for (unsigned r = 0; r < info->regionCount; r++) {
@@ -551,7 +570,7 @@
        if (result != VK_SUCCESS)
           return result;
     }
-@@ -332,9 +699,96 @@
+@@ -332,9 +718,96 @@
  }
  
  static VkResult
@@ -648,7 +667,7 @@
                          const VkImageCopy2 *info)
  {
     VkResult result;
-@@ -394,6 +848,14 @@
+@@ -394,6 +867,14 @@
     const struct nil_image_level *dst_level =
        &dst_img_plane->nil.levels[dst_miplevel];
  
@@ -663,7 +682,7 @@
     const void *src_ptr;
     result = nvk_image_plane_map(src_img_plane, NVKMD_MEM_MAP_RD,
                                  (void **)&src_ptr);
-@@ -557,7 +1019,10 @@
+@@ -557,7 +1038,10 @@
     VkResult result = VK_SUCCESS;
  
     for (unsigned r = 0; r < pCopyImageToImageInfo->regionCount; r++) {
