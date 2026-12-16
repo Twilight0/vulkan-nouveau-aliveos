@@ -325,10 +325,42 @@ int main(int argc, char **argv)
 		.layout = pl,
 		.pNext = &ri,
 	};
+	/* Optional pipeline cache file (VK_GAMEFILL_CACHE): blob-vs-NAK
+	 * SASS comparison starts from the blob's cache blob. */
+	VkPipelineCache pc_cache = VK_NULL_HANDLE;
+	const char *cache_path = getenv("VK_GAMEFILL_CACHE");
+	if (cache_path) {
+		size_t cache_size = 0;
+		void *cache_data = NULL;
+		FILE *cf = fopen(cache_path, "rb");
+		if (cf) {
+			fseek(cf, 0, SEEK_END);
+			long endpos = ftell(cf);
+			if (endpos > 0) {
+				cache_size = (size_t)endpos;
+				cache_data = malloc(cache_size);
+				fseek(cf, 0, SEEK_SET);
+				if (fread(cache_data, 1, cache_size, cf) != cache_size) {
+					free(cache_data);
+					cache_data = NULL;
+					cache_size = 0;
+				}
+			}
+			fclose(cf);
+		}
+		VkPipelineCacheCreateInfo pci_cache = {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+			.initialDataSize = cache_size,
+			.pInitialData = cache_data,
+		};
+		CHECK(vkCreatePipelineCache(dev, &pci_cache, NULL, &pc_cache));
+		free(cache_data);
+	}
+
 	VkPipeline pipelines[8];
 	const uint32_t npipes = argc > 6 ? strtoul(argv[6], NULL, 0) : 1;
 	for (uint32_t i = 0; i < 8; i++)
-		CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, NULL, &pipelines[i]));
+		CHECK(vkCreateGraphicsPipelines(dev, pc_cache, 1, &gp, NULL, &pipelines[i]));
 
 	/* mix: three *different* fragment shaders (big ALU, small ALU,
 	 * textured) on one shared layout, round-robined per draw.  This is
@@ -358,7 +390,23 @@ int main(int argc, char **argv)
 			stm[1].module = fmm;
 			VkGraphicsPipelineCreateInfo gpm = gp;
 			gpm.pStages = stm;
-			CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpm, NULL, &mixpipes[k]));
+			CHECK(vkCreateGraphicsPipelines(dev, pc_cache, 1, &gpm, NULL, &mixpipes[k]));
+		}
+	}
+
+	if (cache_path && pc_cache) {
+		size_t sz = 0;
+		CHECK(vkGetPipelineCacheData(dev, pc_cache, &sz, NULL));
+		if (sz > 0) {
+			void *buf = malloc(sz);
+			CHECK(vkGetPipelineCacheData(dev, pc_cache, &sz, buf));
+			FILE *cf = fopen(cache_path, "wb");
+			if (cf) {
+				fwrite(buf, 1, sz, cf);
+				fclose(cf);
+				fprintf(stderr, "pipeline cache: %zu bytes -> %s\n", sz, cache_path);
+			}
+			free(buf);
 		}
 	}
 
