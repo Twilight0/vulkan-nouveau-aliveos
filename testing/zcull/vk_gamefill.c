@@ -475,6 +475,8 @@ int main(int argc, char **argv)
 			 * depth would be culled by ZCULL after the first draw
 			 * and measure tile tests instead of fragments. */
 			const float depthz = 0.05f + 0.9f * (float)(ndraws * reps - d) / (float)(ndraws * reps + 1);
+			if (argc > 11 && strtoul(argv[11], NULL, 0))
+				continue; /* clear-only: Begin/End still clear */
 			float push[4] = { (float)d, (float)f, depthz, 1.0f };
 			vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, push);
 			if (mix) {
