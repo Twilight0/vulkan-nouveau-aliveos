@@ -400,9 +400,10 @@ int main(int argc, char **argv)
 
 	VkViewport vpd = { 0, 0, (float)w, (float)h, 0, 1 };
 	VkRect2D sc = { { 0, 0 }, { w, h } };
+	const float depthclear = argc > 12 ? strtof(argv[12], NULL) : 1.0f;
 	VkClearValue clr[2] = {
 		{ .color.float32 = { 0, 0, 0, 1 } },
-		{ .depthStencil = { 1.0f, 0 } },
+		{ .depthStencil = { depthclear, 0 } },
 	};
 	VkRenderingAttachmentInfo catt = {
 		.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
