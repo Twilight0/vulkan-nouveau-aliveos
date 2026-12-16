@@ -1,0 +1,41 @@
+device: NVIDIA GeForce 940M (NVK GM108)  depth format: D32_SFLOAT_S8_UINT  mode: model check  cases: 80  seed: 2
+pipelines: 160
+case=0 65x7 steps=10 color=e56534aea5998f5d depth=6fc612f8133a89eb stencil=c6c570827c5a21ca model ok
+case=1 173x127 steps=20 color=fd2a973537f77bbe depth=1b886accf273047a stencil=e70e1e33191ca165 model ok
+case=2 65x7 steps=6 color=479d1a673f9f31cf depth=63c8c11a11f89a2a stencil=92eb84df3fe02e11 model ok
+case=3 127x321 steps=13 color=7bf77a70a52d9f25 depth=4f5f33929b0f1ad4 stencil=b2cc1e5962a43b45 model ok
+case=4 800x450 steps=11 color=26fedb3b62fb9f03 depth=3b0377378daae103 stencil=6974247773ceae83 model ok
+case=5 800x450 steps=17 color=c0923b9a3bdd4583 depth=df9f43f28774c883 stencil=9ff86c0f695c2e36 model ok
+case=6 173x127 steps=7 color=16023a45e5c91b6e depth=b961c002bd94c661 stencil=5abd0a97b2c72eb5 model ok
+case=7 65x7 steps=7 color=5ecfb37ab068cf7c depth=7265b1010a371df4 stencil=33244fb88882c098 model ok
+case=8 321x201 steps=19 color=46ccfa29a9c31a3d depth=8cf486c4d7bd3c6c stencil=d955cce9769b83fc model ok
+case=9 48x48 steps=24 color=c8040d4f6752837e depth=76c310fdf1d2c19b stencil=3d771f34e73e7fa3 model ok
+case=10 127x321 steps=11 color=e76a8f7d4ebd3c05 depth=05f94ef762a8930f stencil=0e0aae850ecb67a0 model ok
+case=11 64x64 steps=8 color=807929fe5c5d5a1b depth=77ed7473b4221abb stencil=bd95fb6dfb2173f1 model ok
+case=12 256x256 steps=12 color=6f804d5de5ef0383 depth=c238af80fc150383 stencil=240b8d0c7bd20383 model ok
+case=13 64x64 steps=15 color=0e289d293a58c383 depth=9c211d721769a383 stencil=cae2b824a5adc383 model ok
+case=14 127x321 steps=11 color=153849b48f6d00f7 depth=2b7e5caaf48d7002 stencil=6d06eaa49f34d817 model ok
+case=15 800x450 steps=19 color=dddd3357f7daa273 depth=3ed9ad03d702ea53 stencil=2134ad687833463f model ok
+case=16 64x64 steps=9 color=76e5e75e99d8c383 depth=276b751294d68383 stencil=b43a063055adc383 model ok
+case=17 321x201 steps=24 color=2ba68472491615d8 depth=89f0143814ad16aa stencil=69fcf5d3414994b9 model ok
+case=18 127x321 steps=15 color=a2138569776ee620 depth=d25d2318420e12e0 stencil=0d4d44b9c66c836e model ok
+case=19 64x64 steps=21 color=1c1fa92e0cba57df depth=19811216d3ecf8e3 stencil=0387d005817d1e11 model ok
+case=20 64x64 steps=24 color=0e447a2764a6828f depth=c6a0e06dab3dc742 stencil=1f7c55e0ebdb2dc7 model ok
+case=21 173x127 steps=14 color=104004f6cec219dc depth=15b2be7894d70273 stencil=075f4004d1d212d6 model ok
+case=22 173x127 steps=6 color=8adab74a0aa313e4 depth=b33a770265fb7c63 stencil=bf2d7be5f66cb82c model ok
+case=23 800x450 steps=24 color=02e90ee27ebf0b3b depth=0982475ca8140bc1 stencil=790bb80dabe763a7 model ok
+case=24 256x256 steps=6 color=6c568e298c344623 depth=b7d8354ce652c543 stencil=9da95e731c3eb433 model ok
+case=25 48x48 steps=7 color=b42a31a06a3d57fb depth=eaa9c16a7fef8534 stencil=fd0bd1ef82b8a083 model ok
+case=26 321x201 steps=6 color=9256c9c366df6785 depth=1412e7718c460134 stencil=f3f6aea421bc0b13 model ok
+case=27 48x48 steps=17 color=fb5a83d5bb5deb6f depth=37c503474bf52c33 stencil=7ed629c47aaf004f model ok
+case=28 64x64 steps=23 color=bc900f74fe31fdde depth=10cf25874eb85821 stencil=c8c66c1748149500 model ok
+case=29 48x48 steps=22 color=5403e4d1c7b2f8a2 depth=33808c61d1036b83 stencil=a7e170cdad823a56 model ok
+case=30 321x201 steps=19 color=2a9fbb89fb32fd00 depth=c6fd41f4643229ee stencil=f2c2880ad02d9489 model ok
+case=31 127x321 steps=17 color=a4ea5ab800bbeb07 depth=afb39a0e4c63af61 stencil=250f712a8d43b6cd model ok
+case=32 321x201 steps=16 color=de94ddcccb493e16 depth=62d21783b7c44265 stencil=0dbc1c20eb29c0b6 model ok
+case=33 321x201 steps=12 color=835eecaa9c635641 depth=99fbdc3ab47b1eb1 stencil=42a868977e6071a7 model ok
+case=34 800x450 steps=20 color=2879958f32ea4f83 depth=36c06664022fa598 stencil=838a640e5fb8d1b2 model ok
+case=35 64x64 steps=22 color=f5bfa613870c6723 depth=66f232db3e398383 stencil=5b63b787b8499519 model ok
+case=36 800x450 steps=9 color=6c58311051343303 depth=fb90d1c05764bd03 stencil=622b7e12d1080ac3 model ok
+case=37 800x450 steps=14 color=ee10a8d99f9b7a83 depth=b65c40be6c483783 stencil=3fbb55069e13f8c3 model ok
+case=38 65x7 steps=9 color=37
