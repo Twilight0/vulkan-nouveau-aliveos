@@ -1092,7 +1092,13 @@ int main(int argc, char **argv)
 			trace_x = trace_y = -1;
 	trace_case = getenv("ZC_TRACE_CASE") ? atoi(getenv("ZC_TRACE_CASE")) : -1;
 
-	ds_format = check_mode || (fmt_env && !strcmp(fmt_env, "D32")) ?
+	/* -c defaults to D32 model-checked; ZC_DEPTH_FORMAT=D24 selects the
+	 * D24_S8 model check instead (color+stencil against the CPU model,
+	 * depth covered by the on/off hash comparison in run.sh - the
+	 * model's float depths cannot be compared bit-exactly against
+	 * interpolated hardware depths in either format). */
+	ds_format = (fmt_env && !strcmp(fmt_env, "D24")) ? VK_FORMAT_D24_UNORM_S8_UINT :
+		    (check_mode || (fmt_env && !strcmp(fmt_env, "D32"))) ?
 		    VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D24_UNORM_S8_UINT;
 
 	VkApplicationInfo app = {
