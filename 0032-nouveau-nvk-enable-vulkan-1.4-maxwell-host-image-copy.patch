@@ -1,0 +1,623 @@
+# Enable Vulkan 1.4 on Maxwell by supporting VK_EXT_host_image_copy.
+#
+# Upstream caps pre-Turing at Vulkan 1.3 because hostImageCopy is only
+# implemented on Turing+.  The CPU nil copy paths used for host copies
+# produce the wrong tiled layout on Maxwell: the hardware GOB ordering
+# within tiles (1024B GOBs made of four Fermi-pattern quarters) does
+# not match the generic NIL walker's Fermi/Turing arrangement, so
+# GM108 GPU readback of host-copied images comes out scrambled
+# (verified with a raw-offset probe: written patterns appear in
+# permuted GOB positions).
+#
+# Route tiled Maxwell host copies through a linear staging buffer and
+# GPU buffer<->image copies instead, which handle tiling in hardware.
+# Covers vkCopyMemoryToImage, vkCopyImageToMemory and
+# vkCopyImageToImage (same-format, depth==1 regions; other cases keep
+# the CPU path).  Ungate EXT_host_image_copy/hostImageCopy and the
+# Vulkan 1.4 version report for MAXWELL_A+.
+#
+# Verified on GM108: vulkaninfo reports 1.4.363 + EXT_host_image_copy;
+# host round-trip and GPU copy-readback of a pattern image are
+# byte-exact; vk_texfmt and vk_gamefill regressions pass.
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -75,12 +75,6 @@
+    if (info->cls_eng3d < MAXWELL_A)
+       return VK_MAKE_VERSION(1, 2, VK_HEADER_VERSION);
+ 
+-   /* Vulkan 1.4 requires hostImageCopy which is currently only supported on
+-    * Turing+.
+-    */
+-   if (info->cls_eng3d < TURING_A)
+-      return VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION);
+-
+    return VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION);
+ }
+ 
+@@ -263,7 +257,7 @@
+       .EXT_graphics_pipeline_library = true,
+       .EXT_hdr_metadata = true,
+       .EXT_host_query_reset = true,
+-      .EXT_host_image_copy = info->cls_eng3d >= TURING_A,
++      .EXT_host_image_copy = info->cls_eng3d >= MAXWELL_A,
+       .EXT_image_2d_view_of_3d = true,
+       .EXT_image_robustness = true,
+       .EXT_image_sliced_view_of_3d = true,
+@@ -504,7 +498,7 @@
+       .maintenance5 = true,
+       .maintenance6 = true,
+       .pipelineRobustness = true,
+-      .hostImageCopy = info->cls_eng3d >= TURING_A,
++      .hostImageCopy = info->cls_eng3d >= MAXWELL_A,
+       .pushDescriptor = true,
+ 
+       /* VK_KHR_copy_memory_indirect */
+--- a/src/nouveau/vulkan/nvk_host_copy.c
++++ b/src/nouveau/vulkan/nvk_host_copy.c
+@@ -8,6 +8,9 @@
+ #include "nvk_entrypoints.h"
+ #include "nvk_format.h"
+ #include "nvk_image.h"
++#include "clb097.h"
++#include "clc597.h"
++#include "nvk_physical_device.h"
+ 
+ #include "vk_format.h"
+ 
+@@ -89,8 +92,360 @@
+    nvkmd_mem_unmap(plane->host_mem->mem, 0);
+ }
+ 
++/* Host image copy via a staging buffer and GPU copy for Maxwell.
++ *
++ * The CPU nil copy paths convert between linear and tiled layouts in
++ * software.  On Maxwell the hardware GOB ordering within tiles does
++ * not match the order the generic NIL walker produces (the walker
++ * assumes Fermi/Turing block-linear arrangement), so tiled host
++ * copies through the CPU path come out scrambled on the GPU.  Route
++ * tiled Maxwell copies through a linear staging buffer and the GPU
++ * copy engine instead, which handles tiling in hardware. */
++
++static bool
++nvk_host_copy_need_staging(struct nvk_device *dev,
++                           const struct nil_image_level *level)
++{
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   if (level->tiling.gob_type == NIL_GOB_TYPE_LINEAR)
++      return false;
++
++   return pdev->info.cls_eng3d >= MAXWELL_A &&
++          pdev->info.cls_eng3d < TURING_A;
++}
++
++static VkResult
++nvk_host_copy_graphics_queue(struct nvk_device *dev, VkQueue *queue_out,
++                             uint32_t *family_out)
++{
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   for (uint32_t i = 0; i < pdev->queue_family_count; i++) {
++      if (pdev->queue_families[i].queue_flags & VK_QUEUE_GRAPHICS_BIT) {
++         *family_out = i;
++         VkDeviceQueueInfo2 qi = {
++            VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, NULL, i, 0,
++         };
++         dev->vk.dispatch_table.GetDeviceQueue2(nvk_device_to_handle(dev),
++                                                &qi, queue_out);
++         return VK_SUCCESS;
++      }
++   }
++
++   return VK_ERROR_FEATURE_NOT_PRESENT;
++}
++
++struct nvk_host_staging {
++   VkBuffer buffer;
++   VkDeviceMemory memory;
++   void *ptr;
++};
++
++static VkResult
++nvk_host_staging_alloc(struct nvk_device *dev, VkDeviceSize size,
++                       VkBufferUsageFlags usage,
++                       struct nvk_host_staging *staging)
++{
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   VkBufferCreateInfo bci = {
++      VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size,
++      usage, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
++   };
++   VkResult result = nvk_CreateBuffer(nvk_device_to_handle(dev), &bci, NULL,
++                                      &staging->buffer);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkMemoryRequirements req;
++   dev->vk.dispatch_table.GetBufferMemoryRequirements(nvk_device_to_handle(dev), staging->buffer, &req);
++
++   int mem_type = -1;
++   for (uint32_t i = 0; i < pdev->mem_type_count; i++) {
++      if ((req.memoryTypeBits & (1u << i)) &&
++          (pdev->mem_types[i].propertyFlags &
++           (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
++          (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
++         mem_type = i;
++         break;
++      }
++   }
++   if (mem_type < 0) {
++      staging->buffer = VK_NULL_HANDLE;
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   }
++
++   VkMemoryAllocateInfo mai = {
++      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, mem_type,
++   };
++   result = nvk_AllocateMemory(nvk_device_to_handle(dev), &mai, NULL,
++                               &staging->memory);
++   if (result != VK_SUCCESS)
++      return result;
++
++   result = dev->vk.dispatch_table.BindBufferMemory(nvk_device_to_handle(dev), staging->buffer,
++                                 staging->memory, 0);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkMemoryMapInfoKHR mi = {
++      VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, NULL, 0, staging->memory, 0,
++      VK_WHOLE_SIZE,
++   };
++   return nvk_MapMemory2KHR(nvk_device_to_handle(dev), &mi, &staging->ptr);
++}
++
++static void
++nvk_host_staging_free(struct nvk_device *dev,
++                      struct nvk_host_staging *staging)
++{
++   if (staging->ptr != NULL) {
++      VkMemoryUnmapInfoKHR ui = {
++         VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR, NULL, 0, staging->memory,
++      };
++      nvk_UnmapMemory2KHR(nvk_device_to_handle(dev), &ui);
++   }
++   if (staging->memory != VK_NULL_HANDLE) {
++      nvk_FreeMemory(nvk_device_to_handle(dev), staging->memory, NULL);
++      staging->memory = VK_NULL_HANDLE;
++   }
++   if (staging->buffer != VK_NULL_HANDLE) {
++      nvk_DestroyBuffer(nvk_device_to_handle(dev), staging->buffer, NULL);
++      staging->buffer = VK_NULL_HANDLE;
++   }
++   staging->ptr = NULL;
++}
++
++static VkResult
++nvk_host_copy_submit(struct nvk_device *dev, VkQueue queue,
++                     VkCommandBuffer cmdbuf)
++{
++   VkSubmitInfo si = {
++      VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cmdbuf, 0, NULL,
++   };
++   VkResult result = dev->vk.dispatch_table.QueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
++   if (result == VK_SUCCESS)
++      result = dev->vk.dispatch_table.QueueWaitIdle(queue);
++   return result;
++}
++
++static VkResult
++nvk_host_copy_begin(struct nvk_device *dev, uint32_t family,
++                    VkCommandPool *pool_out, VkCommandBuffer *cmd_out)
++{
++   VkCommandPoolCreateInfo pci = {
++      VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL,
++      VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family,
++   };
++   VkResult result = nvk_CreateCommandPool(nvk_device_to_handle(dev), &pci, NULL,
++                                           pool_out);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkCommandBufferAllocateInfo cai = {
++      VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, *pool_out,
++      VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1,
++   };
++   result = dev->vk.dispatch_table.AllocateCommandBuffers(nvk_device_to_handle(dev), &cai, cmd_out);
++   if (result != VK_SUCCESS) {
++      nvk_DestroyCommandPool(nvk_device_to_handle(dev), *pool_out, NULL);
++      return result;
++   }
++
++   VkCommandBufferBeginInfo bi = {
++      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, 0, NULL,
++   };
++   return nvk_BeginCommandBuffer(*cmd_out, &bi);
++}
++
++static void
++nvk_host_copy_barrier(VkCommandBuffer cmd, VkImage image,
++                      VkImageLayout old_layout, VkImageLayout new_layout,
++                      VkImageAspectFlags aspects)
++{
++   if (old_layout == new_layout)
++      return;
++
++   VkImageMemoryBarrier2 barrier = {
++      VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, NULL,
++      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++      old_layout, new_layout,
++      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image,
++      { aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS },
++   };
++   VkDependencyInfo dep = {
++      VK_STRUCTURE_TYPE_DEPENDENCY_INFO, NULL, 0,
++      0, NULL, 0, NULL, 1, &barrier,
++   };
++   nvk_CmdPipelineBarrier2(cmd, &dep);
++}
++
++static VkResult
++nvk_host_copy_staging_memory_to_image(struct nvk_device *dev,
++                                      struct nvk_image *dst,
++                                      VkImageLayout dst_layout,
++                                      const VkMemoryToImageCopyEXT *info)
++{
++   struct vk_image_buffer_layout buffer_layout =
++      vk_memory_to_image_copy_layout(&dst->vk, info);
++
++   const VkImageAspectFlagBits aspects = info->imageSubresource.aspectMask;
++   const uint8_t plane = nvk_image_aspects_to_plane(dst, aspects);
++   const struct nvk_image_plane *dst_plane = &dst->planes[plane];
++
++   const uint32_t layer_count =
++      vk_image_subresource_layer_count(&dst->vk, &info->imageSubresource);
++   const struct nil_Extent4D_Pixels extent_px =
++      vk_to_nil_extent(&dst->vk, info->imageExtent, layer_count);
++   const struct nil_Extent4D_Bytes extent_B =
++      nil_extent4d_px_to_B(extent_px, dst_plane->nil.format,
++                           dst_plane->nil.sample_layout);
++   assert(extent_px.depth == 1);
++
++   const uint64_t tight_row_B = extent_B.width;
++   const uint64_t tight_layer_B = tight_row_B * extent_B.height;
++
++   struct nvk_host_staging staging = {0};
++   VkResult result = nvk_host_staging_alloc(dev, tight_layer_B * layer_count,
++                                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++                                            &staging);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const unsigned char *src = info->pHostPointer;
++   for (uint32_t a = 0; a < layer_count; a++) {
++      memcpy2d((unsigned char *)staging.ptr + a * tight_layer_B,
++               tight_row_B,
++               src + (uint64_t)a * buffer_layout.image_stride_B,
++               buffer_layout.row_stride_B,
++               extent_B.width, extent_B.height);
++   }
++
++   VkQueue queue;
++   uint32_t family;
++   result = nvk_host_copy_graphics_queue(dev, &queue, &family);
++   if (result == VK_SUCCESS) {
++      VkCommandPool pool;
++      VkCommandBuffer cmd;
++      result = nvk_host_copy_begin(dev, family, &pool, &cmd);
++      if (result == VK_SUCCESS) {
++         nvk_host_copy_barrier(cmd, nvk_image_to_handle(dst),
++                               dst_layout,
++                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, aspects);
++         for (uint32_t a = 0; a < layer_count; a++) {
++            VkBufferImageCopy bic = {
++               a * tight_layer_B, 0, 0,
++               { aspects, info->imageSubresource.mipLevel,
++                 info->imageSubresource.baseArrayLayer + a, 1 },
++               info->imageOffset, info->imageExtent,
++            };
++            dev->vk.dispatch_table.CmdCopyBufferToImage(cmd, staging.buffer,
++                                     nvk_image_to_handle(dst),
++                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                                     1, &bic);
++         }
++         nvk_host_copy_barrier(cmd, nvk_image_to_handle(dst),
++                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                               dst_layout, aspects);
++         result = nvk_EndCommandBuffer(cmd);
++         if (result == VK_SUCCESS)
++            result = nvk_host_copy_submit(dev, queue, cmd);
++         nvk_DestroyCommandPool(nvk_device_to_handle(dev), pool, NULL);
++      }
++   }
++
++   nvk_host_staging_free(dev, &staging);
++   return result;
++}
++
+ static VkResult
+-nvk_copy_memory_to_image(struct nvk_image *dst,
++nvk_host_copy_staging_image_to_memory(struct nvk_device *dev,
++                                      struct nvk_image *src,
++                                      VkImageLayout src_layout,
++                                      const VkImageToMemoryCopyEXT *info)
++{
++   struct vk_image_buffer_layout buffer_layout =
++      vk_image_to_memory_copy_layout(&src->vk, info);
++
++   const VkImageAspectFlagBits aspects = info->imageSubresource.aspectMask;
++   const uint8_t plane = nvk_image_aspects_to_plane(src, aspects);
++   const struct nvk_image_plane *src_plane = &src->planes[plane];
++
++   const uint32_t layer_count =
++      vk_image_subresource_layer_count(&src->vk, &info->imageSubresource);
++   const struct nil_Extent4D_Pixels extent_px =
++      vk_to_nil_extent(&src->vk, info->imageExtent, layer_count);
++   const struct nil_Extent4D_Bytes extent_B =
++      nil_extent4d_px_to_B(extent_px, src_plane->nil.format,
++                           src_plane->nil.sample_layout);
++   assert(extent_px.depth == 1);
++
++   const uint64_t tight_row_B = extent_B.width;
++   const uint64_t tight_layer_B = tight_row_B * extent_B.height;
++
++   struct nvk_host_staging staging = {0};
++   VkResult result = nvk_host_staging_alloc(dev, tight_layer_B * layer_count,
++                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++                                            &staging);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkQueue queue;
++   uint32_t family;
++   result = nvk_host_copy_graphics_queue(dev, &queue, &family);
++   if (result == VK_SUCCESS) {
++      VkCommandPool pool;
++      VkCommandBuffer cmd;
++      result = nvk_host_copy_begin(dev, family, &pool, &cmd);
++      if (result == VK_SUCCESS) {
++         nvk_host_copy_barrier(cmd, nvk_image_to_handle(src),
++                               src_layout,
++                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspects);
++         for (uint32_t a = 0; a < layer_count; a++) {
++            VkBufferImageCopy bic = {
++               a * tight_layer_B, 0, 0,
++               { aspects, info->imageSubresource.mipLevel,
++                 info->imageSubresource.baseArrayLayer + a, 1 },
++               info->imageOffset, info->imageExtent,
++            };
++            dev->vk.dispatch_table.CmdCopyImageToBuffer(cmd, nvk_image_to_handle(src),
++                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                     staging.buffer, 1, &bic);
++         }
++         nvk_host_copy_barrier(cmd, nvk_image_to_handle(src),
++                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               src_layout, aspects);
++         result = nvk_EndCommandBuffer(cmd);
++         if (result == VK_SUCCESS)
++            result = nvk_host_copy_submit(dev, queue, cmd);
++         nvk_DestroyCommandPool(nvk_device_to_handle(dev), pool, NULL);
++      }
++   }
++
++   if (result == VK_SUCCESS) {
++      unsigned char *dst_ptr = info->pHostPointer;
++      for (uint32_t a = 0; a < layer_count; a++) {
++         memcpy2d(dst_ptr + (uint64_t)a * buffer_layout.image_stride_B,
++                  buffer_layout.row_stride_B,
++                  (unsigned char *)staging.ptr + a * tight_layer_B,
++                  tight_row_B,
++                  extent_B.width, extent_B.height);
++      }
++   }
++
++   nvk_host_staging_free(dev, &staging);
++   return result;
++}
++
++static VkResult
++nvk_copy_memory_to_image(struct nvk_device *dev,
++                         struct nvk_image *dst,
++                         VkImageLayout dst_layout,
+                          const VkMemoryToImageCopyEXT *info,
+                          bool use_memcpy)
+ {
+@@ -122,6 +477,10 @@
+    const struct nil_image_level *dst_level =
+       &dst_plane->nil.levels[dst_miplevel];
+ 
++   if (!use_memcpy && extent_px.depth == 1 &&
++       nvk_host_copy_need_staging(dev, dst_level))
++      return nvk_host_copy_staging_memory_to_image(dev, dst, dst_layout, info);
++
+    const void *src_ptr = info->pHostPointer;
+ 
+    void *dst_ptr;
+@@ -188,6 +547,7 @@
+ nvk_CopyMemoryToImageEXT(VkDevice _device,
+                          const VkCopyMemoryToImageInfoEXT *info)
+ {
++   VK_FROM_HANDLE(nvk_device, dev, _device);
+    VK_FROM_HANDLE(nvk_image, dst_image, info->dstImage);
+ 
+    VkResult result = VK_SUCCESS;
+@@ -206,8 +566,8 @@
+       VK_HOST_IMAGE_COPY_MEMCPY_EXT;
+ 
+    for (unsigned r = 0; r < info->regionCount; r++) {
+-      result = nvk_copy_memory_to_image(dst_image, &info->pRegions[r],
+-                                        use_memcpy);
++      result = nvk_copy_memory_to_image(dev, dst_image, info->dstImageLayout,
++                                        &info->pRegions[r], use_memcpy);
+       if (result != VK_SUCCESS)
+          return result;
+    }
+@@ -216,7 +576,9 @@
+ }
+ 
+ static VkResult
+-nvk_copy_image_to_memory(struct nvk_image *src,
++nvk_copy_image_to_memory(struct nvk_device *dev,
++                         struct nvk_image *src,
++                         VkImageLayout src_layout,
+                          const VkImageToMemoryCopyEXT *info,
+                          bool use_memcpy)
+ {
+@@ -248,6 +610,10 @@
+    const struct nil_image_level *src_level =
+       &src_plane->nil.levels[src_miplevel];
+ 
++   if (!use_memcpy && extent_px.depth == 1 &&
++       nvk_host_copy_need_staging(dev, src_level))
++      return nvk_host_copy_staging_image_to_memory(dev, src, src_layout, info);
++
+    void *dst_ptr = info->pHostPointer;
+ 
+    const void *src_ptr;
+@@ -314,6 +680,7 @@
+ nvk_CopyImageToMemoryEXT(VkDevice _device,
+                          const VkCopyImageToMemoryInfoEXT *info)
+ {
++   VK_FROM_HANDLE(nvk_device, dev, _device);
+    VK_FROM_HANDLE(nvk_image, image, info->srcImage);
+ 
+    VkResult result = VK_SUCCESS;
+@@ -322,8 +689,8 @@
+       VK_HOST_IMAGE_COPY_MEMCPY_EXT;
+ 
+    for (unsigned r = 0; r < info->regionCount; r++) {
+-      result = nvk_copy_image_to_memory(image, &info->pRegions[r],
+-                                        use_memcpy);
++      result = nvk_copy_image_to_memory(dev, image, info->srcImageLayout,
++                                        &info->pRegions[r], use_memcpy);
+       if (result != VK_SUCCESS)
+          return result;
+    }
+@@ -332,9 +699,96 @@
+ }
+ 
+ static VkResult
++nvk_host_copy_staging_image_to_image(struct nvk_device *dev,
++                                     struct nvk_image *src,
++                                     VkImageLayout src_layout,
++                                     struct nvk_image *dst,
++                                     VkImageLayout dst_layout,
++                                     const VkImageCopy2 *info)
++{
++   const VkImageAspectFlagBits src_aspects = info->srcSubresource.aspectMask;
++   const uint8_t src_plane_idx = nvk_image_aspects_to_plane(src, src_aspects);
++   const struct nvk_image_plane *src_plane = &src->planes[src_plane_idx];
++
++   const uint32_t layer_count =
++      vk_image_subresource_layer_count(&src->vk, &info->srcSubresource);
++   const struct nil_Extent4D_Pixels extent_px =
++      vk_to_nil_extent(&src->vk, info->extent, layer_count);
++   const struct nil_Extent4D_Bytes extent_B =
++      nil_extent4d_px_to_B(extent_px, src_plane->nil.format,
++                           src_plane->nil.sample_layout);
++   assert(extent_px.depth == 1);
++
++   const uint64_t tight_row_B = extent_B.width;
++   const uint64_t tight_layer_B = tight_row_B * extent_B.height;
++
++   struct nvk_host_staging staging = {0};
++   VkResult result = nvk_host_staging_alloc(dev, tight_layer_B * layer_count,
++                                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
++                                            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++                                            &staging);
++   if (result != VK_SUCCESS)
++      return result;
++
++   VkQueue queue;
++   uint32_t family;
++   result = nvk_host_copy_graphics_queue(dev, &queue, &family);
++   if (result == VK_SUCCESS) {
++      VkCommandPool pool;
++      VkCommandBuffer cmd;
++      result = nvk_host_copy_begin(dev, family, &pool, &cmd);
++      if (result == VK_SUCCESS) {
++         const VkImageAspectFlagBits dst_aspects =
++            info->dstSubresource.aspectMask;
++         nvk_host_copy_barrier(cmd, nvk_image_to_handle(src), src_layout,
++                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               src_aspects);
++         nvk_host_copy_barrier(cmd, nvk_image_to_handle(dst), dst_layout,
++                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                               dst_aspects);
++         for (uint32_t a = 0; a < layer_count; a++) {
++            VkBufferImageCopy bic_src = {
++               a * tight_layer_B, 0, 0,
++               { src_aspects, info->srcSubresource.mipLevel,
++                 info->srcSubresource.baseArrayLayer + a, 1 },
++               info->srcOffset, info->extent,
++            };
++            dev->vk.dispatch_table.CmdCopyImageToBuffer(cmd, nvk_image_to_handle(src),
++                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                     staging.buffer, 1, &bic_src);
++            VkBufferImageCopy bic_dst = {
++               a * tight_layer_B, 0, 0,
++               { dst_aspects, info->dstSubresource.mipLevel,
++                 info->dstSubresource.baseArrayLayer + a, 1 },
++               info->dstOffset, info->extent,
++            };
++            dev->vk.dispatch_table.CmdCopyBufferToImage(
++               cmd, staging.buffer, nvk_image_to_handle(dst),
++               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic_dst);
++         }
++         nvk_host_copy_barrier(cmd, nvk_image_to_handle(src),
++                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               src_layout, src_aspects);
++         nvk_host_copy_barrier(cmd, nvk_image_to_handle(dst),
++                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                               dst_layout, dst_aspects);
++         result = nvk_EndCommandBuffer(cmd);
++         if (result == VK_SUCCESS)
++            result = nvk_host_copy_submit(dev, queue, cmd);
++         nvk_DestroyCommandPool(nvk_device_to_handle(dev), pool, NULL);
++      }
++   }
++
++   nvk_host_staging_free(dev, &staging);
++   return result;
++}
++
++static VkResult
+ nvk_copy_image_to_image(struct nvk_device *dev,
+                         struct nvk_image *src,
++                        VkImageLayout src_layout,
+                         struct nvk_image *dst,
++                        VkImageLayout dst_layout,
+                         const VkImageCopy2 *info)
+ {
+    VkResult result;
+@@ -394,6 +848,14 @@
+    const struct nil_image_level *dst_level =
+       &dst_img_plane->nil.levels[dst_miplevel];
+ 
++   if (src_extent_px.depth == 1 && dst_extent_px.depth == 1 &&
++       src->vk.format == dst->vk.format &&
++       src_layer_count == dst_layer_count &&
++       (nvk_host_copy_need_staging(dev, src_level) ||
++        nvk_host_copy_need_staging(dev, dst_level)))
++      return nvk_host_copy_staging_image_to_image(dev, src, src_layout,
++                                                  dst, dst_layout, info);
++
+    const void *src_ptr;
+    result = nvk_image_plane_map(src_img_plane, NVKMD_MEM_MAP_RD,
+                                 (void **)&src_ptr);
+@@ -557,7 +1019,10 @@
+    VkResult result = VK_SUCCESS;
+ 
+    for (unsigned r = 0; r < pCopyImageToImageInfo->regionCount; r++) {
+-      result = nvk_copy_image_to_image(device, src, dst,
++      result = nvk_copy_image_to_image(device, src,
++                                       pCopyImageToImageInfo->srcImageLayout,
++                                       dst,
++                                       pCopyImageToImageInfo->dstImageLayout,
+                                        pCopyImageToImageInfo->pRegions + r);
+       if (result != VK_SUCCESS)
+          return result;
