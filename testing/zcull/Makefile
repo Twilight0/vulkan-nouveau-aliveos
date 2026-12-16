@@ -45,14 +45,17 @@ no_zcull.so: no_zcull.c
 	$(CC) -O2 -shared -fPIC $(DRM_CFLAGS) -o $@ $< -ldl
 
 GF_SHADERS = vk-gamefill.vert vk-gamefill-frag-big.frag \
-             vk-gamefill-frag-small.frag vk-gamefill-frag-tex.frag
+             vk-gamefill-frag-small.frag vk-gamefill-frag-tex.frag \
+             vk-gamefill-frag-pressure.frag
 GF_SPV = vk-gamefill.vert.spv vk-gamefill-frag-big.spv \
-         vk-gamefill-frag-small.spv vk-gamefill-frag-tex.spv
+         vk-gamefill-frag-small.spv vk-gamefill-frag-tex.spv \
+         vk-gamefill-frag-pressure.spv
 
 vk-gamefill.vert.spv: vk-gamefill.vert ; $(GLSL) -o $@ $<
 vk-gamefill-frag-big.spv: vk-gamefill-frag-big.frag ; $(GLSL) -o $@ $<
 vk-gamefill-frag-small.spv: vk-gamefill-frag-small.frag ; $(GLSL) -o $@ $<
 vk-gamefill-frag-tex.spv: vk-gamefill-frag-tex.frag ; $(GLSL) -o $@ $<
+vk-gamefill-frag-pressure.spv: vk-gamefill-frag-pressure.frag ; $(GLSL) -o $@ $<
 
 vk-gamefill-spv.h: mkspv-gamefill.py $(GF_SPV)
 	python3 mkspv-gamefill.py

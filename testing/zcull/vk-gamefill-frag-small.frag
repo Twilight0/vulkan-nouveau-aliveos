@@ -2,6 +2,7 @@
 layout(push_constant) uniform PC { vec4 p; } pc;
 layout(location=0) in float vdepth;
 layout(location=0) out vec4 o;
+layout(depth_any) out float gl_FragDepth;
 
 void main() {
     vec4 v0 = vec4(gl_FragCoord.xy * 0.0013, pc.p.x * 0.0007, pc.p.y * 0.0011);
@@ -429,5 +430,6 @@ void main() {
     iv = ivec4(v0 * 91.0) + ivec4(v1 * 57.0);
     v0 += vec4(iv) * vec4(0.00430000);
 
+    gl_FragDepth = vdepth;
     o = vec4(v0.xy + v1.xy, acc * 0.001 + v0.z, 1.0);
 }

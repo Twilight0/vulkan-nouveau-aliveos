@@ -233,7 +233,8 @@ int main(int argc, char **argv)
 
 	const unsigned char *frag;
 	unsigned frag_len;
-	if (texmode) { frag = vk_gamefill_frag_tex_spv; frag_len = vk_gamefill_frag_tex_spv_len; }
+	if (texmode == 2) { frag = vk_gamefill_frag_pressure_spv; frag_len = vk_gamefill_frag_pressure_spv_len; }
+	else if (texmode) { frag = vk_gamefill_frag_tex_spv; frag_len = vk_gamefill_frag_tex_spv_len; }
 	else if (alulayers > 110) { frag = vk_gamefill_frag_big_spv; frag_len = vk_gamefill_frag_big_spv_len; }
 	else { frag = vk_gamefill_frag_small_spv; frag_len = vk_gamefill_frag_small_spv_len; }
 	VkShaderModuleCreateInfo sm = {
@@ -448,8 +449,8 @@ int main(int argc, char **argv)
 		const uint32_t reps = argc > 7 ? strtoul(argv[7], NULL, 0) : 1;
 		const uint32_t npass = (ndraws * reps + perpass - 1) / perpass;
 		for (uint32_t pg = 0; pg < npass; pg++) {
-		catt.loadOp = (f == 0 && pg == 0) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-		datt.loadOp = (f == 0 && pg == 0) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+		catt.loadOp = pg == 0 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+		datt.loadOp = pg == 0 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 		vkCmdBeginRendering(cmd, &rinfo);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[0]);
 		if (texmode || mix)
@@ -469,7 +470,12 @@ int main(int argc, char **argv)
 			} else {
 				vkCmdSetScissor(cmd, 0, 1, &sc);
 			}
-			float push[4] = { (float)d, (float)f, 0.5f, 1.0f };
+			/* Strictly decreasing depth per draw: every draw passes
+			 * the ZDIR_LESS ZCULL test and actually shades.  Equal
+			 * depth would be culled by ZCULL after the first draw
+			 * and measure tile tests instead of fragments. */
+			const float depthz = 0.05f + 0.9f * (float)(ndraws * reps - d) / (float)(ndraws * reps + 1);
+			float push[4] = { (float)d, (float)f, depthz, 1.0f };
 			vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, push);
 			if (mix) {
 				/* Different shader every draw; rebind the

@@ -46,6 +46,7 @@ HDR = """#version 450
 layout(push_constant) uniform PC { vec4 p; } pc;
 layout(location=0) in float vdepth;
 layout(location=0) out vec4 o;
+layout(depth_any) out float gl_FragDepth;
 %s
 void main() {
     vec4 v0 = vec4(gl_FragCoord.xy * 0.0013, pc.p.x * 0.0007, pc.p.y * 0.0011);
@@ -54,6 +55,7 @@ void main() {
     ivec4 iv;
     vec4 samp;
 %s
+    gl_FragDepth = vdepth;
     o = vec4(v0.xy + v1.xy, acc * 0.001 + v0.z, 1.0);
 }
 """
@@ -64,3 +66,22 @@ void main() {
     HDR % ("layout(binding=0) uniform sampler2D tex;", emit(120, 7))
 )
 print("wrote 3 fragment shaders")
+
+
+def pressure_shader():
+    chains = 24
+    steps = 6
+    decls = "\n".join(f"    vec4 a{k} = v0 * {0.11 + k * 0.07:.4f} + v1 * {1.31 - k * 0.09:.4f};" for k in range(chains))
+    body = []
+    for st in range(steps):
+        for k in range(chains):
+            a = 0.53 + 0.001 * ((st * 8 + k) % 40)
+            b = 1.71 - 0.002 * ((st * 3 + k) % 30)
+            body.append(f"    a{k} = fma(a{k}, vec4({a:.6f}), a{(k + 1) % chains} * vec4({b:.6f}));")
+        if st % 4 == 3:
+            body.append(f"    iv = ivec4(a{st % chains}) + ivec4(a{(st + 3) % chains});")
+            body.append(f"    a{st % chains} += vec4(iv) * vec4(0.00390625);")
+    total = " + ".join(f"a{k}" for k in range(chains))
+    return HDR % ("", decls + "\n" + "\n".join(body) + f"\n    v0 += {total};")
+
+(here / "vk-gamefill-frag-pressure.frag").write_text(pressure_shader())

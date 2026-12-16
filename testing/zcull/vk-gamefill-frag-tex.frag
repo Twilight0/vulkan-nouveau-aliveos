@@ -2,6 +2,7 @@
 layout(push_constant) uniform PC { vec4 p; } pc;
 layout(location=0) in float vdepth;
 layout(location=0) out vec4 o;
+layout(depth_any) out float gl_FragDepth;
 layout(binding=0) uniform sampler2D tex;
 void main() {
     vec4 v0 = vec4(gl_FragCoord.xy * 0.0013, pc.p.x * 0.0007, pc.p.y * 0.0011);
@@ -831,5 +832,6 @@ void main() {
     v0 = fma(v0 * 0.53700000, vec4(-2.22700000), v1 * 0.15500000);
     acc += dot(v0, v1);
 
+    gl_FragDepth = vdepth;
     o = vec4(v0.xy + v1.xy, acc * 0.001 + v0.z, 1.0);
 }

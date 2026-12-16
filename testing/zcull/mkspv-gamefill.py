@@ -10,6 +10,7 @@ for name, src in [
     ("frag_big", "vk-gamefill-frag-big"),
     ("frag_small", "vk-gamefill-frag-small"),
     ("frag_tex", "vk-gamefill-frag-tex"),
+    ("frag_pressure", "vk-gamefill-frag-pressure"),
 ]:
     data = (here / f"{src}.spv").read_bytes()
     out.append(f"static const unsigned char vk_gamefill_{name}_spv[] = {{")
