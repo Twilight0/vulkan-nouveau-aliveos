@@ -26,6 +26,24 @@
 # shaderOutputLayer).  This broke vk_meta blit pipeline creation on
 # GM108 (DXVK presenter/blit pipelines failed with
 # VK_ERROR_UNKNOWN) independent of the 1.4 enablement.
+#
+# Also ungates VK_EXT_device_generated_commands (features
+# deviceGeneratedCommands/dynamicGeneratedPipelineLayout) for
+# MAXWELL_A: the implementation is software preprocess dispatches
+# whose QMDs already come from the device QMD heap workaround for
+# pre-MAXWELL_COMPUTE_B (see nvk_cmd_buffer_alloc_qmd).  Verified
+# with a minimal generated-draw test on GM108 (preprocess +
+# execute renders correctly).  MultiDrawIndirectCount stays
+# Turing-gated.
+#
+# Known limitation: shaderOutputLayer is ungated so meta shaders
+# compile, but GM107 hardware does not route VS-written layer
+# (RT_ARRAY_INDEX) to the rasterizer - fragments with a VS Layer
+# write are discarded (verified with a layered-render test for
+# both immediate and push-constant layer values).  Layer writes
+# from GS are unaffected.  This matches the upstream MAXWELL_B
+# gate being hardware-based; the ungate only avoids hard
+# spirv_to_nir failures in vk_meta pipelines on GM108.
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -75,12 +75,6 @@
@@ -41,6 +59,15 @@
     return VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION);
  }
  
+@@ -247,7 +241,7 @@
+       .EXT_depth_range_unrestricted = info->cls_eng3d >= VOLTA_A,
+       .EXT_descriptor_buffer = info->cls_eng3d >= MAXWELL_A,
+       .EXT_descriptor_indexing = true,
+-      .EXT_device_generated_commands = info->cls_eng3d >= MAXWELL_B,
++      .EXT_device_generated_commands = info->cls_eng3d >= MAXWELL_A,
+       .EXT_discard_rectangles = true,
+ #ifdef VK_USE_PLATFORM_DISPLAY_KHR
+       .EXT_display_control = true,
 @@ -263,7 +257,7 @@
        .EXT_graphics_pipeline_library = true,
        .EXT_hdr_metadata = true,
@@ -68,6 +95,17 @@
        .pushDescriptor = true,
  
        /* VK_KHR_copy_memory_indirect */
+@@ -658,8 +652,8 @@
+        *
+        * See also nvk_cmd_buffer_alloc_qmd().
+        */
+-      .deviceGeneratedCommands = info->cls_eng3d >= MAXWELL_B,
+-      .dynamicGeneratedPipelineLayout = info->cls_eng3d >= MAXWELL_B,
++      .deviceGeneratedCommands = info->cls_eng3d >= MAXWELL_A,
++      .dynamicGeneratedPipelineLayout = info->cls_eng3d >= MAXWELL_A,
+ 
+       /* VK_EXT_dynamic_rendering_unused_attachments */
+       .dynamicRenderingUnusedAttachments = true,
 --- a/src/nouveau/vulkan/nvk_host_copy.c
 +++ b/src/nouveau/vulkan/nvk_host_copy.c
 @@ -8,6 +8,9 @@
