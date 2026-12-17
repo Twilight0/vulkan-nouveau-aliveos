@@ -128,7 +128,7 @@
        } else if (f->deref_type == nir_deref_type_struct) {
           addr = nir_iadd_imm(b, addr,
                               emu_struct_field_offset_B(cur_type,
-@@ -2640,6 +2658,595 @@
+@@ -2640,6 +2658,598 @@
     return nir_vec3(b, x, y, z);
  }
  
@@ -624,6 +624,7 @@
 +   unsigned writer_off;
 +   unsigned stride_B;
 +   nir_variable *own_flag_var;
++   nir_variable *own_mask_var; /* vector vars: per-component own-write mask */
 +};
 +struct emu_shared_phase_site {
 +   nir_instr *instr;
@@ -670,8 +671,10 @@
 +               *has_atomic = true;
 +            if (intr->intrinsic == nir_intrinsic_store_deref) {
 +               nir_def *value = intr->src[1].ssa;
++               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
 +               if (nir_intrinsic_write_mask(intr) !=
-+                   BITFIELD_MASK(value->num_components))
++                   BITFIELD_MASK(value->num_components) ||
++                   deref->type != var->type)
 +                  *has_partial_store = true;
 +            }
 +            if (intr->intrinsic == nir_intrinsic_load_deref && *phase > 0)
@@ -724,7 +727,7 @@
  static VkResult
  vk_graphics_pipeline_emulate_mesh_with_gs(
     struct vk_device *device,
-@@ -2651,9 +3258,10 @@
+@@ -2651,9 +3261,10 @@
        return VK_SUCCESS;
  
     int mesh_idx = -1;
@@ -736,7 +739,7 @@
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
     }
-@@ -2704,26 +3312,246 @@
+@@ -2704,24 +3315,244 @@
         nir_instr_type_phi)
        return VK_SUCCESS;
  
@@ -869,8 +872,8 @@
 +                   aop == nir_atomic_op_fmin || aop == nir_atomic_op_fmax)
 +                  return VK_SUCCESS;
 +            }
-+         }
-+      }
+          }
+       }
 +      {
 +         unsigned ninstr = 0;
 +         nir_foreach_block(block, mesh_impl)
@@ -922,14 +925,14 @@
 +                     bad = true;
 +               }
 +            }
-          }
++         }
 +         ralloc_free(taint.defs);
 +         ralloc_free(taint.vars);
 +         if (bad)
 +            return VK_SUCCESS;
-       }
-    }
- 
++      }
++   }
++
 +   /* Task payload layout (name -> offset), computed from the task
 +    * stage's NIR so the mesh side can redirect payload accesses
 +    * to the same scratch slots the emulated task-as-compute
@@ -988,12 +991,10 @@
 +       task_payload_stride > EMU_SCRATCH_PAYLOAD_CAP_B) {
 +      ralloc_free(mesh_nir);
 +      return VK_SUCCESS;
-+   }
-+
+    }
+ 
     nir_shader *nir = nir_shader_clone(NULL, mesh_nir);
-    if (nir == NULL)
-       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-@@ -2755,9 +3583,10 @@
+@@ -2755,9 +3586,10 @@
        pair->per_primitive = var->data.per_primitive;
        pair->is_indices =
           var->data.location == VARYING_SLOT_PRIMITIVE_INDICES;
@@ -1006,7 +1007,7 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2802,18 +3631,183 @@
+@@ -2802,18 +3634,188 @@
        }
        pair_count++;
     }
@@ -1053,6 +1054,7 @@
 +         ralloc_free(nir);
 +         return VK_SUCCESS;
 +      }
++      memset(&shared_vars[shared_count], 0, sizeof(shared_vars[0]));
 +      shared_vars[shared_count].var = var;
 +      shared_vars[shared_count].offset_B =
 +         (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) + scratch_total_B;
@@ -1117,6 +1119,7 @@
 +    * capturing per-phase shared stores so consumers in the
 +    * serial loop see producer writes from later lanes. */
 +   bool shared_capture = false;
++   bool shared_partial_stores = false;
 +   struct emu_shared_phase_site *phase_sites = NULL;
 +   unsigned phase_site_count = 0;
 +   nir_variable *flag_last_tid_var = NULL;
@@ -1134,14 +1137,14 @@
 +                            shared_count, phase_sites, &phase_site_count,
 +                            ninstr_all + 1, &has_atomic,
 +                            &has_partial_store, &has_late_load);
++      shared_partial_stores = has_partial_store;
 +      const unsigned phases = phase + 1;
-+      if (!cf_barrier && has_late_load && !has_atomic &&
-+          !has_partial_store && phases >= 2) {
++      if (!cf_barrier && has_late_load && !has_atomic && phases >= 2) {
 +         unsigned total_B = scratch_total_B;
 +         bool fits = true;
 +         for (unsigned i = 0; i < shared_count && fits; i++) {
 +            shared_vars[i].stride_B =
-+               align(MAX2(emu_type_size_B(shared_vars[i].var->type), 4), 4);
++               align(emu_type_size_B(shared_vars[i].var->type), 16);
 +            shared_vars[i].cap_off =
 +               (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) + total_B;
 +            total_B += align(phases * total_threads *
@@ -1163,6 +1166,9 @@
 +            for (unsigned i = 0; i < shared_count; i++) {
 +               shared_vars[i].own_flag_var = nir_local_variable_create(
 +                  impl, glsl_uint_type(), "emu_own_flag");
++               if (glsl_type_is_vector(shared_vars[i].var->type))
++                  shared_vars[i].own_mask_var = nir_local_variable_create(
++                     impl, glsl_uint_type(), "emu_own_mask");
 +            }
 +         }
 +      }
@@ -1190,7 +1196,7 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2827,6 +3821,461 @@
+@@ -2827,6 +3829,461 @@
              nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
  
              switch (intr->intrinsic) {
@@ -1652,7 +1658,7 @@
              case nir_intrinsic_load_local_invocation_id:
                 nir_def_replace(&intr->def,
                                 emu_local_id_vec(&b, nir_load_var(&b, tid_var),
-@@ -2836,6 +4285,14 @@
+@@ -2836,6 +4293,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -1667,7 +1673,7 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +4349,166 @@
+@@ -2892,10 +4357,376 @@
                       break;
                    }
                 }
@@ -1703,9 +1709,13 @@
 +                     nir_push_if(&b, nir_ine(
 +                        &b, nir_load_var(&b, tid_var),
 +                        nir_load_var(&b, flag_last_tid_var)));
-+                     for (unsigned i = 0; i < shared_count; i++)
++                     for (unsigned i = 0; i < shared_count; i++) {
 +                        nir_store_var(&b, shared_vars[i].own_flag_var,
 +                                      nir_imm_int(&b, 0), 0x1);
++                        if (shared_vars[i].own_mask_var)
++                           nir_store_var(&b, shared_vars[i].own_mask_var,
++                                         nir_imm_int(&b, 0), 0x1);
++                     }
 +                     nir_store_var(&b, flag_last_tid_var,
 +                                   nir_load_var(&b, tid_var), 0x1);
 +                     nir_pop_if(&b, NULL);
@@ -1714,21 +1724,6 @@
 +                     unsigned mask = nir_intrinsic_write_mask(intr);
 +                     nir_def *value = intr->src[1].ssa;
 +                     unsigned ncomp = value->num_components;
-+                     if (mask != BITFIELD_MASK(ncomp)) {
-+                        /* Partial vector store: read-modify-write
-+                         * against the slot. */
-+                        nir_def *old = nir_load_global(
-+                           &b, ncomp, value->bit_size, addr,
-+                           .align_mul = 16);
-+                        nir_def *comps[4];
-+                        for (unsigned c = 0; c < ncomp; c++) {
-+                           comps[c] = (mask & (1u << c)) ?
-+                              nir_channel(&b, value, c) :
-+                              nir_channel(&b, old, c);
-+                        }
-+                        value = ncomp == 1 ? comps[0] :
-+                                 nir_vec(&b, comps, ncomp);
-+                     }
 +                     if (shared_capture) {
 +                        unsigned phase = emu_shared_phase_of(
 +                           phase_sites, phase_site_count, &intr->instr);
@@ -1739,6 +1734,9 @@
 +                           nir_iadd_imm(&b,
 +                                        nir_load_mesh_scratch_address(&b),
 +                                        svar->offset_B));
++                        nir_def *cap_base = nir_iadd_imm(
++                           &b, nir_load_mesh_scratch_address(&b),
++                           svar->cap_off);
 +                        nir_def *cap_off = nir_iadd(&b,
 +                           nir_imm_int64(&b, (int64_t)phase *
 +                                             total_threads *
@@ -1746,27 +1744,217 @@
 +                           nir_imul_imm(&b, nir_u2u64(&b, tid),
 +                                        svar->stride_B));
 +                        cap_off = nir_iadd(&b, cap_off, elem_off);
-+                        nir_push_if(&b, is_capture);
-+                        nir_store_global(&b, value,
-+                           nir_iadd(&b,
++                        nir_def *cap_addr = nir_iadd(&b, cap_base, cap_off);
++                        const bool partial =
++                           mask != BITFIELD_MASK(ncomp);
++                        if (phase > 0) {
++                           /* Initialize this lane's capture slot
++                            * from the previous phase's final image
++                            * once (first write this phase), so
++                            * unwritten components merge correctly
++                            * in the capture; the compute pass
++                            * merges against the same image unless
++                            * the lane already wrote this phase. */
++                           nir_def *writer = nir_load_global(&b, 1, 32,
 +                              nir_iadd_imm(&b,
 +                                           nir_load_mesh_scratch_address(&b),
-+                                           svar->cap_off),
-+                              cap_off),
-+                           .align_mul = 16);
-+                        nir_store_global(&b, tid,
-+                           nir_iadd_imm(&b,
-+                                        nir_load_mesh_scratch_address(&b),
-+                                        svar->writer_off + phase * 4),
-+                           .align_mul = 16);
-+                        nir_pop_if(&b, NULL);
-+                        nir_push_if(&b, nir_ieq_imm(
-+                           &b, nir_load_var(&b, capture_var), 0));
-+                        nir_store_global(&b, value, addr, .align_mul = 16);
-+                        nir_store_var(&b, svar->own_flag_var,
-+                                      nir_imm_int(&b, 1), 0x1);
-+                        nir_pop_if(&b, NULL);
++                                           svar->writer_off + (phase - 1) * 4),
++                              .align_mul = 16);
++                           nir_push_if(&b, nir_iand(&b, is_capture,
++                              nir_ieq_imm(&b,
++                                          nir_load_var(&b,
++                                                       svar->own_flag_var),
++                                          0)));
++                           for (unsigned off = 0; off < svar->stride_B;
++                                off += 16) {
++                              nir_def *src_off = nir_iadd(&b,
++                                 nir_imm_int64(&b, (int64_t)(phase - 1) *
++                                                   total_threads *
++                                                   svar->stride_B),
++                                 nir_imul_imm(&b, nir_u2u64(&b, writer),
++                                              svar->stride_B));
++                              nir_def *chunk = nir_load_global(&b, 4, 32,
++                                 nir_iadd(&b, nir_iadd(&b, cap_base, src_off),
++                                          nir_imm_int64(&b, off)),
++                                 .align_mul = 16);
++                              nir_def *dst_off = nir_iadd(&b,
++                                 nir_imm_int64(&b, (int64_t)phase *
++                                                   total_threads *
++                                                   svar->stride_B),
++                                 nir_imul_imm(&b, nir_u2u64(&b, tid),
++                                              svar->stride_B));
++                              dst_off = nir_iadd(&b, dst_off,
++                                                 nir_imm_int64(&b, off));
++                              nir_store_global(&b, chunk,
++                                 nir_iadd(&b, cap_base, dst_off),
++                                 .align_mul = 16);
++                           }
++                           nir_pop_if(&b, NULL);
++                        }
++                        if (partial) {
++                           nir_def *comps_cap[4];
++                           nir_def *old_cap = nir_load_global(
++                              &b, ncomp, value->bit_size, cap_addr,
++                              .align_mul = 4);
++                           for (unsigned c = 0; c < ncomp; c++) {
++                              comps_cap[c] = (mask & (1u << c)) ?
++                                 nir_channel(&b, value, c) :
++                                 nir_channel(&b, old_cap, c);
++                           }
++                           nir_def *merged_cap =
++                              ncomp == 1 ? comps_cap[0] :
++                              nir_vec(&b, comps_cap, ncomp);
++                           nir_def *old_live = nir_load_global(
++                              &b, ncomp, value->bit_size, addr,
++                              .align_mul = 16);
++                           nir_def *old_b = old_live;
++                           nir_def *cap_prev = NULL;
++                           if (phase > 0) {
++                              nir_def *writer = nir_load_global(&b, 1, 32,
++                                 nir_iadd_imm(&b,
++                                              nir_load_mesh_scratch_address(&b),
++                                              svar->writer_off +
++                                              (phase - 1) * 4),
++                                 .align_mul = 16);
++                              nir_def *prev_off = nir_iadd(&b,
++                                 nir_imm_int64(&b, (int64_t)(phase - 1) *
++                                                   total_threads *
++                                                   svar->stride_B),
++                                 nir_imul_imm(&b, nir_u2u64(&b, writer),
++                                              svar->stride_B));
++                              prev_off = nir_iadd(&b, prev_off, elem_off);
++                              cap_prev = nir_load_global(
++                                 &b, ncomp, value->bit_size,
++                                 nir_iadd(&b, cap_base, prev_off),
++                                 .align_mul = 4);
++                              old_b = nir_bcsel(&b,
++                                 nir_ine_imm(&b,
++                                             nir_load_var(&b,
++                                                          svar->own_flag_var),
++                                             0),
++                                 old_live, cap_prev);
++                           }
++                           nir_def *comps_live[4];
++                           {
++                              nir_def *own_mask = svar->own_mask_var ?
++                                 nir_load_var(&b, svar->own_mask_var) :
++                                 nir_imm_int(&b, 0);
++                              nir_def *base_comp = nir_imm_int(&b, 0);
++                              if (svar->own_mask_var) {
++                                 unsigned elem_sz =
++                                    emu_type_size_B(svar->var->type) /
++                                    glsl_get_vector_elements(
++                                       svar->var->type);
++                                 base_comp = nir_udiv(&b,
++                                    nir_u2u32(&b, elem_off),
++                                    nir_imm_int(&b, elem_sz));
++                              }
++                              for (unsigned c = 0; c < ncomp; c++) {
++                                 if (mask & (1u << c)) {
++                                    comps_live[c] =
++                                       nir_channel(&b, value, c);
++                                 } else if (svar->own_mask_var &&
++                                            phase > 0) {
++                                    nir_def *bit = nir_iand_imm(&b,
++                                       nir_ushr(&b, own_mask,
++                                                nir_iadd_imm(&b, base_comp,
++                                                             (int)c)),
++                                       1);
++                                    nir_def *old_c = nir_bcsel(&b,
++                                       nir_ine_imm(&b, bit, 0),
++                                       nir_channel(&b, old_live, c),
++                                       nir_channel(&b, cap_prev, c));
++                                    comps_live[c] = old_c;
++                                 } else {
++                                    comps_live[c] =
++                                       nir_channel(&b, old_b, c);
++                                 }
++                              }
++                           }
++                           nir_def *merged_live =
++                              ncomp == 1 ? comps_live[0] :
++                              nir_vec(&b, comps_live, ncomp);
++                           nir_push_if(&b, is_capture);
++                           nir_store_global(&b, merged_cap, cap_addr,
++                                            .align_mul = 4);
++                           nir_store_global(&b, tid,
++                              nir_iadd_imm(&b,
++                                           nir_load_mesh_scratch_address(&b),
++                                           svar->writer_off + phase * 4),
++                              .align_mul = 16);
++                           nir_store_var(&b, svar->own_flag_var,
++                                         nir_imm_int(&b, 1), 0x1);
++                           nir_pop_if(&b, NULL);
++                           nir_push_if(&b, nir_ieq_imm(
++                              &b, nir_load_var(&b, capture_var), 0));
++                           nir_store_global(&b, merged_live, addr,
++                                            .align_mul = 4);
++                           nir_store_var(&b, svar->own_flag_var,
++                                         nir_imm_int(&b, 1), 0x1);
++                           if (svar->own_mask_var) {
++                              unsigned elem_sz =
++                                 emu_type_size_B(svar->var->type) /
++                                 glsl_get_vector_elements(
++                                    svar->var->type);
++                              nir_def *base_comp = nir_udiv(&b,
++                                 nir_u2u32(&b, elem_off),
++                                 nir_imm_int(&b, elem_sz));
++                              nir_store_var(&b, svar->own_mask_var,
++                                 nir_ior(&b,
++                                    nir_load_var(&b, svar->own_mask_var),
++                                    nir_ishl(&b, nir_imm_int(&b, mask),
++                                             base_comp)),
++                                 0x1);
++                           }
++                           nir_pop_if(&b, NULL);
++                        } else {
++                           nir_push_if(&b, is_capture);
++                           nir_store_global(&b, value, cap_addr,
++                                            .align_mul = 16);
++                           nir_store_global(&b, tid,
++                              nir_iadd_imm(&b,
++                                           nir_load_mesh_scratch_address(&b),
++                                           svar->writer_off + phase * 4),
++                              .align_mul = 16);
++                           nir_pop_if(&b, NULL);
++                           nir_push_if(&b, nir_ieq_imm(
++                              &b, nir_load_var(&b, capture_var), 0));
++                           nir_store_global(&b, value, addr, .align_mul = 16);
++                           nir_store_var(&b, svar->own_flag_var,
++                                         nir_imm_int(&b, 1), 0x1);
++                           if (svar->own_mask_var) {
++                              unsigned elem_sz =
++                                 emu_type_size_B(svar->var->type) /
++                                 glsl_get_vector_elements(
++                                    svar->var->type);
++                              nir_def *base_comp = nir_udiv(&b,
++                                 nir_u2u32(&b, elem_off),
++                                 nir_imm_int(&b, elem_sz));
++                              nir_store_var(&b, svar->own_mask_var,
++                                 nir_ior(&b,
++                                    nir_load_var(&b, svar->own_mask_var),
++                                    nir_ishl(&b, nir_imm_int(&b, mask),
++                                             base_comp)),
++                                 0x1);
++                           }
++                           nir_pop_if(&b, NULL);
++                        }
 +                     } else {
++                        if (mask != BITFIELD_MASK(ncomp)) {
++                           /* Partial vector store: read-modify-write
++                            * against the slot. */
++                           nir_def *old = nir_load_global(
++                              &b, ncomp, value->bit_size, addr,
++                              .align_mul = 16);
++                           nir_def *comps[4];
++                           for (unsigned c = 0; c < ncomp; c++) {
++                              comps[c] = (mask & (1u << c)) ?
++                                 nir_channel(&b, value, c) :
++                                 nir_channel(&b, old, c);
++                           }
++                           value = ncomp == 1 ? comps[0] :
++                                    nir_vec(&b, comps, ncomp);
++                        }
 +                        if (capture_needed) {
 +                           nir_push_if(&b, nir_ieq_imm(
 +                              &b, nir_load_var(&b, capture_var), 0));
@@ -1812,12 +2000,40 @@
 +                                              svar->cap_off),
 +                                 cap_off),
 +                              .align_mul = 16);
-+                           val = nir_bcsel(&b,
-+                              nir_ine_imm(&b,
-+                                          nir_load_var(&b,
-+                                                       svar->own_flag_var),
-+                                          0),
-+                              val, cap_val);
++                           if (svar->own_mask_var) {
++                              unsigned elem_sz =
++                                 emu_type_size_B(svar->var->type) /
++                                 glsl_get_vector_elements(svar->var->type);
++                              nir_def *own_mask =
++                                 nir_load_var(&b, svar->own_mask_var);
++                              nir_def *base_comp = nir_udiv(&b,
++                                 nir_u2u32(&b, elem_off),
++                                 nir_imm_int(&b, elem_sz));
++                              nir_def *comps[4];
++                              for (unsigned c = 0;
++                                   c < glsl_get_vector_elements(t); c++) {
++                                 nir_def *bit = nir_iand_imm(&b,
++                                    nir_ushr(&b, own_mask,
++                                             nir_iadd_imm(&b, base_comp,
++                                                          (int)c)),
++                                    1);
++                                 comps[c] = nir_bcsel(&b,
++                                    nir_ine_imm(&b, bit, 0),
++                                    nir_channel(&b, val, c),
++                                    nir_channel(&b, cap_val, c));
++                              }
++                              val = glsl_get_vector_elements(t) == 1 ?
++                                 comps[0] :
++                                 nir_vec(&b, comps,
++                                         glsl_get_vector_elements(t));
++                           } else {
++                              val = nir_bcsel(&b,
++                                 nir_ine_imm(&b,
++                                             nir_load_var(&b,
++                                                          svar->own_flag_var),
++                                             0),
++                                 val, cap_val);
++                           }
 +                        }
 +                     }
 +                     nir_def_replace(&intr->def, val);
@@ -1838,7 +2054,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2909,7 +4522,13 @@
+@@ -2909,7 +4740,13 @@
                       ralloc_free(nir);
                       return VK_SUCCESS;
                    }
@@ -1852,7 +2068,7 @@
                    nir_instr_remove(&intr->instr);
                 } else {
                    const struct glsl_type *t = orig->type;
-@@ -2921,12 +4540,73 @@
+@@ -2921,12 +4758,77 @@
                 }
                 break;
              }
@@ -1919,14 +2135,18 @@
 +               if (shared_capture) {
 +                  /* New barrier phase: own-write flags reset so
 +                   * later loads read previous-phase captures. */
-+                  for (unsigned i = 0; i < shared_count; i++)
++                  for (unsigned i = 0; i < shared_count; i++) {
 +                     nir_store_var(&b, shared_vars[i].own_flag_var,
 +                                   nir_imm_int(&b, 0), 0x1);
++                     if (shared_vars[i].own_mask_var)
++                        nir_store_var(&b, shared_vars[i].own_mask_var,
++                                      nir_imm_int(&b, 0), 0x1);
++                  }
 +               }
                 nir_instr_remove(&intr->instr);
                 break;
              default:
-@@ -2936,6 +4616,10 @@
+@@ -2936,6 +4838,10 @@
        }
     }
  
@@ -1937,7 +2157,7 @@
     /* Wrap the body in the per-thread loop: extract the original
      * body, emit loop head, reinsert the body inside the loop. */
     nir_builder b = nir_builder_create(impl);
-@@ -2944,9 +4628,40 @@
+@@ -2944,9 +4850,51 @@
     nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
                                          nir_after_impl(impl));
     b.cursor = junction;
@@ -1948,9 +2168,13 @@
 +   nir_store_var(&b, pass_var, nir_imm_int(&b, 0), 0x1);
 +   if (shared_capture) {
 +      nir_store_var(&b, flag_last_tid_var, nir_imm_int(&b, -1), 0x1);
-+      for (unsigned i = 0; i < shared_count; i++)
++      for (unsigned i = 0; i < shared_count; i++) {
 +         nir_store_var(&b, shared_vars[i].own_flag_var,
 +                       nir_imm_int(&b, 0), 0x1);
++         if (shared_vars[i].own_mask_var)
++            nir_store_var(&b, shared_vars[i].own_mask_var,
++                          nir_imm_int(&b, 0), 0x1);
++      }
 +   }
 +   if (overflow_off != UINT_MAX) {
 +      nir_store_global(&b, nir_imm_int(&b, 0),
@@ -1959,12 +2183,19 @@
 +                       .align_mul = 16);
 +   }
 +   nir_loop *pass_loop = nir_push_loop(&b);
++   /* Partial shared stores need a second capture pass: a
++    * lane's init-copy from the previous phase's capture slot
++    * can run (serially) before the producer lane's own
++    * capture pass has populated that slot. */
++   const unsigned pass_count = !capture_needed ? 1 :
++      (shared_capture && shared_partial_stores) ? 3 : 2;
 +   nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, pass_var),
-+                                capture_needed ? 2 : 1));
++                                pass_count));
 +   nir_store_var(&b, capture_var,
 +                 capture_needed ?
 +                    nir_bcsel(&b,
-+                              nir_ieq_imm(&b, nir_load_var(&b, pass_var), 0),
++                              nir_ult_imm(&b, nir_load_var(&b, pass_var),
++                                          pass_count - 1),
 +                              nir_imm_int(&b, 1), nir_imm_int(&b, 0)) :
 +                    nir_imm_int(&b, 0), 0x1);
     nir_store_var(&b, tid_var, nir_imm_int(&b, 0), 0x1);
@@ -1978,7 +2209,7 @@
     nir_loop *loop = nir_push_loop(&b);
     nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
                                  total_threads));
-@@ -2954,8 +4669,20 @@
+@@ -2954,8 +4902,20 @@
     nir_store_var(&b, tid_var,
                   nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
     nir_pop_loop(&b, loop);
@@ -2001,7 +2232,7 @@
     {
        nir_def *vc = nir_umin_imm(&b, nir_load_var(&b, vert_count_var),
                                   max_verts_out);
-@@ -3045,6 +4772,8 @@
+@@ -3045,6 +5005,8 @@
                      0x1);
        nir_pop_loop(&b, loop2);
     }
@@ -2010,7 +2241,7 @@
  
     /* The original mesh output variables are now dead (all accesses
      * redirected to scratch); DCE their remaining deref chains and
-@@ -3052,6 +4781,11 @@
+@@ -3052,6 +5014,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -2022,7 +2253,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +4802,8 @@
+@@ -3068,7 +5035,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -2032,7 +2263,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +4930,302 @@
+@@ -3195,6 +5163,302 @@
        }
     }
  
