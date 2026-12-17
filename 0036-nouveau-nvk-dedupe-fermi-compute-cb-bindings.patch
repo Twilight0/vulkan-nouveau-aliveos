@@ -79,13 +79,14 @@
        P_MTHD(p, NV90C0, SET_CTA_PROGRAM_START);
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
-@@ -4488,6 +4488,9 @@
+@@ -4488,6 +4488,10 @@
  static void
  nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
  {
 +   /* Graphics flushes may rebind shared constant-buffer state on
 +    * Fermi; drop the compute CB binding cache. */
 +   cmd->state.cs.fermi_cb_cache_valid = false;
- 
++
     if (nvk_cmd_buffer_3d_cls(cmd) < KEPLER_A && cmd->state.gfx.fermi_cb0_dirty)
        nvk_cmd_restore_fermi_cb0(cmd);
+ 

@@ -43,8 +43,7 @@
  system_value("cull_line_viewport_xy_scale_and_offset_amd", 4)
 --- a/src/vulkan/runtime/vk_device.h
 +++ b/src/vulkan/runtime/vk_device.h
-@@ -154,6 +154,11 @@
-     * rasterizer has no conservative support (pre-Maxwell-B NVK). */
+@@ -155,5 +155,11 @@
     bool emulate_conservative_raster_with_gs;
  
 +   /** Emulate mesh shaders with an injected geometry shader (the
@@ -52,21 +51,23 @@
 +    * serially per workgroup and emits its primitives).  Set by
 +    * drivers without mesh hardware (pre-Turing NVK). */
 +   bool emulate_mesh_with_gs;
- 
++
     /** Acceleration structure build vtable for common BVH building. */
     const struct vk_acceleration_structure_build_ops *as_build_ops;
+ 
 --- a/src/vulkan/runtime/vk_pipeline.c
 +++ b/src/vulkan/runtime/vk_pipeline.c
-@@ -39,6 +39,8 @@
+@@ -38,6 +38,9 @@
+ #include "vk_sampler.h"
  #include "vk_shader.h"
  #include "vk_shader_module.h"
- 
++
 +#include "glsl_types.h"
 +#include "nir_deref.h"
  #include "vk_util.h"
  
  #include "nir_builder.h"
-@@ -2500,6 +2502,707 @@
+@@ -2498,6 +2500,707 @@
     return VK_SUCCESS;
  }
  
@@ -774,8 +775,7 @@
  static VkResult
  vk_create_graphics_pipeline(struct vk_device *device,
                              struct vk_pipeline_cache *cache,
-@@ -2636,15 +3339,26 @@
-       if (!is_library) {
+@@ -2635,13 +3339,25 @@
           const struct vk_rasterization_state *rs =
              state_tmp.rs != NULL ? state_tmp.rs : &pipeline->linked.dynamic.rs;
 +         /* Mesh pipelines have no input-assembly state (state_tmp.ia
@@ -794,7 +794,7 @@
              rs->polygon_mode);
           if (result != VK_SUCCESS)
              goto fail_stages;
- 
++
 +         result = vk_graphics_pipeline_emulate_mesh_with_gs(
 +            device, &compile_info, pipeline_layout, pipeline_flags);
 +         if (result != VK_SUCCESS)
@@ -887,10 +887,13 @@
  static const struct nvk_mme_test_case *mme_tests[NVK_MME_COUNT] = {
 --- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
 +++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
-@@ -1401,6 +1401,9 @@
-    case nir_intrinsic_load_mesh_dispatch_dims:
-       return lower_sysval_to_root_table(b, intrin, draw.mesh.group_count, ctx);
+@@ -1398,6 +1398,12 @@
+    case nir_intrinsic_load_viewport_scale:
+       return lower_sysval_to_root_table(b, intrin, draw.viewport_scale, ctx);
  
++   case nir_intrinsic_load_mesh_dispatch_dims:
++      return lower_sysval_to_root_table(b, intrin, draw.mesh.group_count, ctx);
++
 +   case nir_intrinsic_load_mesh_scratch_address:
 +      return lower_sysval_to_root_table(b, intrin, mesh_scratch_addr, ctx);
 +

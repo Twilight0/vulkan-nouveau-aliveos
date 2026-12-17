@@ -47,10 +47,10 @@
     OPT(nir, nir_lower_undef_to_zero, NULL);
 --- a/src/nouveau/compiler/nak_nir_lower_cmat.c
 +++ b/src/nouveau/compiler/nak_nir_lower_cmat.c
-@@ -1087,6 +1087,573 @@
+@@ -1087,5 +1087,573 @@
  }
  
- 
++
 +/* Pre-Turing (SM50/SM52) cooperative matrix lowering.
 + *
 + * Maxwell has no tensor cores, so instead of the HMMA layouts above
@@ -621,16 +621,16 @@
  bool
  nak_nir_lower_cmat(nir_shader *nir, const struct nak_compiler *nak)
  {
-@@ -1096,6 +1663,9 @@
-        !nir->info.cs.has_cooperative_matrix)
+@@ -1096,5 +1664,9 @@
        return false;
  
 +   /* Maxwell has no tensor cores: use the replication lowering. */
 +   if (nak->sm < 60)
 +      return nak_nir_lower_cmat_sm50(nir);
- 
++
     struct hash_table *type_mapping = _mesa_pointer_hash_table_create(NULL);
  
+    /* Remap all cmat shader temp var to array of scalars */
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -122,7 +122,7 @@

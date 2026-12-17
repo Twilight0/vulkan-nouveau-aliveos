@@ -59,7 +59,7 @@
  static struct nvk_fermi_su_descriptor
 --- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
 +++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
-@@ -467,6 +467,15 @@
+@@ -467,6 +467,16 @@
     }
     cmd->state.cs.fermi_cb_cache_valid = true;
  
@@ -72,12 +72,13 @@
 +         cmd->state.gfx.fermi_tex[s][i].valid = false;
 +   for (unsigned i = 0; i < ARRAY_SIZE(cmd->state.gfx.fermi_su); i++)
 +      cmd->state.gfx.fermi_su[i].valid = false;
- 
++
     if (shader_changed) {
        P_MTHD(p, NV90C0, SET_CTA_PROGRAM_START);
+       P_NV90C0_SET_CTA_PROGRAM_START(p, shader->hdr_addr);
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
-@@ -4460,6 +4460,13 @@
+@@ -4460,6 +4460,14 @@
     if (nvk_cmd_buffer_3d_cls(cmd) >= KEPLER_A)
        return;
  
@@ -88,6 +89,8 @@
 +      cmd->state.cs.fermi_tex[i].valid = false;
 +   for (unsigned i = 0; i < ARRAY_SIZE(cmd->state.cs.fermi_su); i++)
 +      cmd->state.cs.fermi_su[i].valid = false;
- 
++
     struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+ 
+    for (mesa_shader_stage stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
  

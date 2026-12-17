@@ -168,7 +168,7 @@
 +   bool have_task_stage = false;
     for (uint32_t i = 0; i < compile_info->stage_count; i++) {
        if (compile_info->stages[i].stage == MESA_SHADER_TASK)
--         return VK_SUCCESS; /* task shaders are phase 3 */
+-         return VK_SUCCESS; /* task shaders are phase 2 */
 +         have_task_stage = true;
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
@@ -657,6 +657,15 @@
           nvk_cmd_bind_graphics_shader(cmd, stages[i], shader);
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -22,6 +22,8 @@
+ #include "nv_push_cl902d.h"
+ #include "nv_push_cl906f.h"
+ #include "nv_push_cl9097.h"
++#include "cla0c0.h"
++#include "nv_push_cla0c0.h"
+ #include "nv_push_cl9297.h"
+ #include "nv_push_cl90b5.h"
+ #include "nv_push_cl90c0.h"
 @@ -5953,6 +5953,8 @@
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);

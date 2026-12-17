@@ -27,7 +27,7 @@
 #
 --- a/src/nouveau/vulkan/nvk_cmd_indirect.c
 +++ b/src/nouveau/vulkan/nvk_cmd_indirect.c
-@@ -664,9 +664,71 @@
+@@ -664,9 +664,72 @@
     nvk_nir_push_dw(b, p, first_instance);
  }
  
@@ -97,10 +97,11 @@
 +      build_draw_count_pre_turing(b, p, token_addr, false);
 +      return;
 +   }
- 
++
     nir_def *addr_lo = load_global_dw(b, token_addr, 0);
     nir_def *addr_hi = load_global_dw(b, token_addr, 1);
-@@ -683,8 +745,13 @@
+    nir_def *stride  = load_global_dw(b, token_addr, 2);
+@@ -682,8 +744,14 @@
  
  static void
  build_draw_indexed_count(nir_builder *b, struct nvk_nir_push *p,
@@ -112,10 +113,11 @@
 +      build_draw_count_pre_turing(b, p, token_addr, true);
 +      return;
 +   }
- 
++
     nir_def *addr_lo = load_global_dw(b, token_addr, 0);
     nir_def *addr_hi = load_global_dw(b, token_addr, 1);
-@@ -773,11 +840,11 @@
+    nir_def *stride  = load_global_dw(b, token_addr, 2);
+@@ -771,11 +839,11 @@
           break;
  
        case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_COUNT_EXT:
