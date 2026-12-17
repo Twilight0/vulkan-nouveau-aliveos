@@ -14,6 +14,8 @@
 #include <vulkan/vulkan.h>
 #include "vk-mesh-mesh-spv.h"
 #include "vk-mesh-fs-spv.h"
+#include "vk_taskmesh_mesh-spv.h"
+#include "vk_taskmesh_task-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -89,7 +91,7 @@ int main(void)
     const char *dexts[] = { "VK_EXT_mesh_shader" };
     VkPhysicalDeviceMeshShaderFeaturesEXT mf = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
-        .meshShader = VK_TRUE, .taskShader = VK_FALSE,
+        .meshShader = VK_TRUE, .taskShader = VK_TRUE,
     };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &mf,
@@ -260,6 +262,60 @@ int main(void)
         }
     }
 
+    /* Task+mesh pipeline: the task shader stores payload=42 and
+     * launches mesh workgroups; the payload-aware mesh shader
+     * only raises the triangle when the payload reads back 42,
+     * so a pass proves task dispatch + payload transfer. */
+    VkPipeline pipe2;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_taskmesh_task_spv, vk_taskmesh_task_spv_len);
+        VkShaderModule mesh2_mod = make_mod(dev, vk_taskmesh_mesh_spv, vk_taskmesh_mesh_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh2_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        VkViewport vp = { 0, 0, W, H, 0, 1 };
+        VkRect2D sc = { { 0, 0 }, { W, H } };
+        VkPipelineViewportStateCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1, .pViewports = &vp,
+            .scissorCount = 1, .pScissors = &sc,
+        };
+        VkPipelineRasterizationStateCreateInfo rci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL,
+            .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            .lineWidth = 1.0f,
+        };
+        VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+        VkPipelineColorBlendStateCreateInfo bci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &cba,
+        };
+        VkGraphicsPipelineCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = 3, .pStages = stages,
+            .pViewportState = &vci,
+            .pRasterizationState = &rci,
+            .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo) {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+            .pColorBlendState = &bci,
+            .layout = playout, .renderPass = rp,
+        };
+        VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe2);
+        if (r != VK_SUCCESS) {
+            printf("task+mesh pipeline create failed: %d\n", r);
+            return 1;
+        }
+    }
+
     /* Indirect mesh command buffers: two {x,y,z} commands and a
      * count buffer. */
     VkBuffer indirect_buf, count_buf;
@@ -318,6 +374,8 @@ int main(void)
         { "indirect2 fixed=2", 1, 2 },
         { "indirectCount count=0", 2, 0 },
         { "indirectCount count=1", 2, 1 },
+        { "task 1x1x1", 3, 1 },
+        { "task 2x1x1", 3, 2 },
     };
     int failures = 0;
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
@@ -341,10 +399,13 @@ int main(void)
             .clearValueCount = 1, .pClearValues = &clear,
         };
         vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 3 ? pipe2 : pipe);
         if (cases[tc].kind == 0) {
             draw_mesh(cmd, 1, 1, 1);
             draw_mesh(cmd, 2, 2, 1);
+        } else if (cases[tc].kind >= 3) {
+            draw_mesh(cmd, cases[tc].count, 1, 1);
         } else if (cases[tc].kind == 1) {
             draw_mesh_indirect2(cmd, indirect_buf, 0, 2, 12);
         } else {

@@ -1,0 +1,746 @@
+# NVK: implement task shaders on Maxwell via task-as-compute
+# dispatch (mesh-via-GS phase 3).
+#
+# The task stage is rewritten to a COMPUTE stage at pipeline
+# creation, in its own partition at the end of the stage list so
+# it is never linked with the geometry stages (linking it there
+# corrupts GS output, and binding it as the compute shader at
+# graphics-bind time also breaks GS draws on GM108).  Payload
+# variables become per-task-workgroup slots in the mesh scratch
+# buffer; launch_mesh_workgroups becomes a lane-0 dims store
+# plus an atomic launched-total into the scratch header.  The
+# mesh stage's payload accesses are redirected to the slot of
+# the launching workgroup (uniform-launch assumption: all mesh
+# workgroups read the slot of the single launching task
+# workgroup; mesh outputs move to a staging region after the
+# payload slots).  The generic graphics bind appends the
+# COMPUTE stage only for emulated pipelines, and NVK stashes it
+# (instead of binding it as cs.shader) for dispatch.
+#
+# At CmdDrawMeshTasksEXT time on pre-Turing hardware with a task
+# pipeline bound, the task-as-compute shader is dispatched via
+# nvk_cmd_dispatch_with_root with a root table mirrored from the
+# graphics descriptor state (compute state untouched), the
+# scratch header is zeroed with the draw-param instanceCount
+# preset, and after a WAIT_FOR_IDLE/SET_REFERENCE sync the GS
+# point draw fetches dims (slot 0) and {total,1,0,0} params from
+# scratch via push-indirect.  Mesh-only pipelines keep the
+# phase-1/2 inline recording.
+#
+# taskShader is advertised on MAXWELL_A+ (Turing keeps its
+# hardware path).  Unsupported shapes (subgroup ops in task or
+# mesh, task_payload atomic intrinsics, direct
+# load/store_task_payload intrinsics, partial payload writes,
+# payloads larger than the 48K scratch region, mesh user shared
+# variables) leave the pipeline untransformed, exactly as in
+# phases 1-2.  No new driver logging.
+#
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -1217,8 +1217,8 @@
+    }
+ 
+    uint32_t stage_count = 0;
+-   mesa_shader_stage stages[ARRAY_SIZE(all_gfx_stages)];
+-   struct vk_shader *shaders[ARRAY_SIZE(all_gfx_stages)];
++   mesa_shader_stage stages[ARRAY_SIZE(all_gfx_stages) + 1];
++   struct vk_shader *shaders[ARRAY_SIZE(all_gfx_stages) + 1];
+ 
+    VkShaderStageFlags vk_stages = 0;
+    for (uint32_t i = 0; i < ARRAY_SIZE(all_gfx_stages); i++) {
+@@ -1234,6 +1234,18 @@
+       shaders[stage_count] = stage_shader[stage];
+       stage_count++;
+    }
++   /* Emulated mesh pipelines may carry the rewritten task shader
++    * as a COMPUTE stage (own partition, never linked with the
++    * geometry stages and not a real graphics stage).  Append it
++    * so the driver can stash it for draw-time dispatch; drivers
++    * without mesh emulation never produce such a stage. */
++   if (device->emulate_mesh_with_gs &&
++       stage_shader[MESA_SHADER_COMPUTE] != NULL) {
++      stages[stage_count] = MESA_SHADER_COMPUTE;
++      shaders[stage_count] = stage_shader[MESA_SHADER_COMPUTE];
++      stage_count++;
++   }
++
+    ops->cmd_bind_shaders(cmd_buffer, stage_count, stages, shaders);
+ 
+    if (gfx_pipeline != NULL) {
+@@ -2524,6 +2536,8 @@
+    bool per_primitive;
+    bool is_indices;
+    bool is_position_struct;
++   bool is_payload; /* task payload var (mesh side): slot via payload_off */
++   unsigned payload_off;
+ };
+ 
+ /* Packed size/alignment approximations (std430-style) used only for
+@@ -2641,6 +2655,84 @@
+    return nir_vec3(b, x, y, z);
+ }
+ 
++/* Emulated task+mesh scratch layout (single cmd-pool allocation):
++ * [0..16) atomic launched-workgroup total, [16..4096) per-task-
++ * workgroup launch dims slots (16B each), [4096..53248) payload
++ * slots (one per task workgroup), [53248..) mesh staging slots
++ * (mesh outputs + mesh-local user shared vars). */
++#define EMU_SCRATCH_DIMS_OFF 16u
++#define EMU_SCRATCH_PAYLOAD_OFF 4096u
++#define EMU_SCRATCH_PAYLOAD_CAP_B (48u * 1024u)
++#define EMU_SCRATCH_STAGING_OFF (EMU_SCRATCH_PAYLOAD_OFF + EMU_SCRATCH_PAYLOAD_CAP_B)
++
++static nir_def *
++emu_scratch_addr_from_base(nir_builder *b, nir_def *addr,
++                           nir_deref_instr *orig,
++                           const struct glsl_type *root_type)
++{
++   nir_deref_path path;
++   nir_deref_path_init(&path, orig, NULL);
++   const struct glsl_type *cur_type = root_type;
++   for (unsigned i = 1; path.path[i]; i++) {
++      nir_deref_instr *f = path.path[i];
++      if (f->deref_type == nir_deref_type_array) {
++         const struct glsl_type *elem = glsl_get_array_element(cur_type);
++         unsigned stride = align(emu_type_size_B(elem),
++                                 emu_type_align_B(elem));
++         addr = nir_iadd(b, addr,
++                         nir_imul_imm(b, nir_u2u64(b, f->arr.index.ssa),
++                                      stride));
++         cur_type = elem;
++      } else if (f->deref_type == nir_deref_type_struct) {
++         addr = nir_iadd_imm(b, addr,
++                             emu_struct_field_offset_B(cur_type,
++                                                       f->strct.index));
++         cur_type = glsl_get_struct_field(cur_type, f->strct.index);
++      } else {
++         return NULL;
++      }
++   }
++   return addr;
++}
++
++/* Linear workgroup id from the workgroup id / num-workgroups sysvals
++ * (compute form, used by the emulated task shader). */
++static nir_def *
++emu_wg_linear(nir_builder *b)
++{
++   nir_def *wg = nir_load_workgroup_id(b);
++   nir_def *dims = nir_load_num_workgroups(b);
++   nir_def *x = nir_channel(b, wg, 0);
++   nir_def *dx = nir_channel(b, dims, 0);
++   nir_def *y = nir_channel(b, wg, 1);
++   nir_def *dy = nir_channel(b, dims, 1);
++   nir_def *z = nir_channel(b, wg, 2);
++   return nir_iadd(b, nir_iadd(b, x, nir_imul(b, dx, y)),
++                   nir_imul(b, nir_imul(b, dx, dy), z));
++}
++
++/* Scratch address of a task-payload variable for the mesh
++ * workgroup currently executed by the GS invocation
++ * (gl_PrimitiveIDIn).  Slots are indexed by
++ * primitive_id / launched_total (uniform-launch assumption: the
++ * task shader launches all mesh workgroups from one workgroup,
++ * so every mesh workgroup reads slot 0); clamped to the slot
++ * count that fits the payload region. */
++static nir_def *
++emu_payload_slot_addr(nir_builder *b, unsigned var_off,
++                      unsigned stride, unsigned max_slots)
++{
++   nir_def *scratch = nir_load_mesh_scratch_address(b);
++   nir_def *total = nir_load_global(b, 1, 32, scratch, .align_mul = 4);
++   nir_def *slot = nir_udiv(b, nir_load_primitive_id(b),
++                            nir_umax_imm(b, total, 1));
++   if (max_slots > 0)
++      slot = nir_umin_imm(b, slot, max_slots - 1);
++   nir_def *addr = nir_iadd_imm(b, scratch,
++                                EMU_SCRATCH_PAYLOAD_OFF + var_off);
++   return nir_iadd(b, addr, nir_imul_imm(b, nir_u2u64(b, slot), stride));
++}
++
+ static VkResult
+ vk_graphics_pipeline_emulate_mesh_with_gs(
+    struct vk_device *device,
+@@ -2652,9 +2744,10 @@
+       return VK_SUCCESS;
+ 
+    int mesh_idx = -1;
++   bool have_task_stage = false;
+    for (uint32_t i = 0; i < compile_info->stage_count; i++) {
+       if (compile_info->stages[i].stage == MESA_SHADER_TASK)
+-         return VK_SUCCESS; /* task shaders are phase 3 */
++         have_task_stage = true;
+       if (compile_info->stages[i].stage == MESA_SHADER_MESH)
+          mesh_idx = i;
+    }
+@@ -2722,12 +2815,76 @@
+             const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+             if (strstr(name, "subgroup") || strstr(name, "shuffle") ||
+                 strstr(name, "ballot") || strstr(name, "read_invocation") ||
+-                strstr(name, "quad") || strstr(name, "task_payload"))
++                strstr(name, "quad") ||
++                strcmp(name, "load_task_payload") == 0 ||
++                strcmp(name, "store_task_payload") == 0 ||
++                strcmp(name, "task_payload_atomic") == 0 ||
++                strcmp(name, "task_payload_atomic_swap") == 0)
+                return VK_SUCCESS;
+          }
+       }
+    }
+ 
++   /* Task payload layout (name -> offset), computed from the task
++    * stage's NIR so the mesh side can redirect payload accesses
++    * to the same scratch slots the emulated task-as-compute
++    * shader writes. */
++   struct emu_task_payload_var {
++      char name[64];
++      unsigned offset;
++   } task_pvars[64];
++   unsigned task_pvar_count = 0;
++   unsigned task_payload_total_B = 0;
++   if (have_task_stage) {
++      int task_idx0 = -1;
++      for (uint32_t i = 0; i < compile_info->stage_count; i++) {
++         if (compile_info->stages[i].stage == MESA_SHADER_TASK)
++            task_idx0 = i;
++      }
++      if (task_idx0 < 0 ||
++          compile_info->stages[task_idx0].precomp == NULL) {
++         ralloc_free(mesh_nir);
++         return VK_SUCCESS;
++      }
++      const struct nir_shader_compiler_options *tnir_options0 =
++         ops->get_nir_options(device->physical, MESA_SHADER_TASK,
++                              &compile_info->stages[task_idx0].precomp->rs);
++      nir_shader *tnir0 = vk_pipeline_precomp_shader_get_nir(
++         compile_info->stages[task_idx0].precomp, tnir_options0);
++      if (tnir0 == NULL) {
++         ralloc_free(mesh_nir);
++         return VK_SUCCESS;
++      }
++      nir_variable *tv;
++      nir_foreach_variable_with_modes(
++         tv, tnir0, nir_var_mem_shared | nir_var_mem_task_payload) {
++         if (task_pvar_count >= ARRAY_SIZE(task_pvars)) {
++            ralloc_free(tnir0);
++            ralloc_free(mesh_nir);
++            return VK_SUCCESS;
++         }
++         snprintf(task_pvars[task_pvar_count].name,
++                  sizeof(task_pvars[task_pvar_count].name), "%s",
++                  tv->name);
++         task_pvars[task_pvar_count].offset =
++            align(task_payload_total_B, emu_type_align_B(tv->type));
++         task_payload_total_B = task_pvars[task_pvar_count].offset +
++                                emu_type_size_B(tv->type);
++         task_pvar_count++;
++      }
++      ralloc_free(tnir0);
++   }
++   unsigned task_payload_stride = align(task_payload_total_B, 16);
++   if (task_payload_stride == 0)
++      task_payload_stride = 16;
++   unsigned task_payload_max_slots =
++      EMU_SCRATCH_PAYLOAD_CAP_B / task_payload_stride;
++   if (have_task_stage &&
++       task_payload_stride > EMU_SCRATCH_PAYLOAD_CAP_B) {
++      ralloc_free(mesh_nir);
++      return VK_SUCCESS;
++   }
++
+    nir_shader *nir = nir_shader_clone(NULL, mesh_nir);
+    if (nir == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -2759,9 +2916,10 @@
+       pair->per_primitive = var->data.per_primitive;
+       pair->is_indices =
+          var->data.location == VARYING_SLOT_PRIMITIVE_INDICES;
+-      pair->slot_offset_B = scratch_total_B;
++      pair->slot_offset_B =
++         (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) + scratch_total_B;
+       scratch_total_B += align(emu_type_size_B(var->type), 16);
+-      if (scratch_total_B > 32 * 1024) {
++      if (scratch_total_B > (have_task_stage ? 12 * 1024 : 32 * 1024)) {
+          ralloc_free(nir);
+          return VK_SUCCESS;
+       }
+@@ -2806,6 +2964,35 @@
+       }
+       pair_count++;
+    }
++   /* Mesh task-payload variables: matched by name to the task
++    * shader's payload layout; accesses are redirected to the
++    * per-workgroup payload slots in scratch (see the rewrite
++    * loop).  Unmatched payload vars leave the pipeline
++    * untransformed. */
++   if (have_task_stage) {
++      nir_variable *tpvar;
++      nir_foreach_variable_with_modes(tpvar, nir, nir_var_mem_task_payload) {
++         unsigned toff = 0;
++         bool found = false;
++         for (unsigned i = 0; i < task_pvar_count; i++) {
++            if (strcmp(task_pvars[i].name, tpvar->name) == 0) {
++               toff = task_pvars[i].offset;
++               found = true;
++               break;
++            }
++         }
++         if (!found || pair_count >= ARRAY_SIZE(pairs)) {
++            ralloc_free(nir);
++            return VK_SUCCESS;
++         }
++         struct emu_mesh_pair *pair = &pairs[pair_count++];
++         memset(pair, 0, sizeof(*pair));
++         pair->mesh_var = tpvar;
++         pair->gs_var = NULL;
++         pair->is_payload = true;
++         pair->payload_off = toff;
++      }
++   }
+    if (pair_count == 0) {
+       ralloc_free(nir);
+       return VK_SUCCESS;
+@@ -2898,8 +3085,17 @@
+                }
+                if (pair == NULL)
+                   break; /* not a mesh output (shouldn't happen) */
+-               nir_def *addr = emu_scratch_addr_for_deref(
+-                  &b, orig, pair->slot_offset_B, pair->mesh_var->type);
++               nir_def *addr;
++               if (pair->is_payload) {
++                  nir_def *base = emu_payload_slot_addr(
++                     &b, pair->payload_off, task_payload_stride,
++                     task_payload_max_slots);
++                  addr = emu_scratch_addr_from_base(
++                     &b, base, orig, pair->mesh_var->type);
++               } else {
++                  addr = emu_scratch_addr_for_deref(
++                     &b, orig, pair->slot_offset_B, pair->mesh_var->type);
++               }
+                if (addr == NULL) {
+                   ralloc_free(nir);
+                   return VK_SUCCESS;
+@@ -3056,6 +3252,10 @@
+     * the GS outputs. */
+    NIR_PASS(_, nir, nir_opt_dce);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
++   if (have_task_stage) {
++      NIR_PASS(_, nir, nir_remove_dead_variables,
++               nir_var_mem_task_payload, NULL);
++   }
+ 
+    nir->info.stage = MESA_SHADER_GEOMETRY;
+    nir->info.gs.input_primitive = MESA_PRIM_POINTS;
+@@ -3072,7 +3272,8 @@
+     * draw path can read via the shader's shared_size... but NAK
+     * would allocate SLM from it, so stash the size in the mesh
+     * section instead and zero shared_size. */
+-   nir->info.mesh.max_vertices_out = scratch_total_B;
++   nir->info.mesh.max_vertices_out =
++      (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) + scratch_total_B;
+    nir->info.shared_size = 0;
+    nir->info.workgroup_size[0] = 1;
+    nir->info.workgroup_size[1] = 1;
+@@ -3199,6 +3400,268 @@
+       }
+    }
+ 
++
++   /* Task stage -> compute stage (phase 3): the task shader is
++    * rewritten to a compute shader that runs at mesh-draw time
++    * (dispatched by the driver, never bound as a graphics stage).
++    * Payload variables (mem_shared / mem_task_payload) become
++    * per-task-workgroup slots in scratch; launch_mesh_workgroups
++    * becomes a lane-0 dims store + atomic total into scratch.
++    * The stage moves to the end in its own partition so it is
++    * never linked with the geometry stages.  On any unsupported
++    * shape the task stage is left as-is (the mesh transform above
++    * has already run; the unconverted task stage then fails
++    * cleanly in the driver compiler on pre-Turing hardware). */
++   if (have_task_stage) {
++      int task_idx = -1;
++      for (uint32_t i = 0; i < compile_info->stage_count; i++) {
++         if (compile_info->stages[i].stage == MESA_SHADER_TASK)
++            task_idx = i;
++      }
++      struct vk_pipeline_stage *task_stage =
++         task_idx >= 0 ? &compile_info->stages[task_idx] : NULL;
++      if (task_stage != NULL && task_stage->precomp != NULL) {
++         const struct nir_shader_compiler_options *tnir_options =
++            ops->get_nir_options(device->physical, MESA_SHADER_TASK,
++                                 &task_stage->precomp->rs);
++         nir_shader *tnir =
++            vk_pipeline_precomp_shader_get_nir(task_stage->precomp,
++                                               tnir_options);
++         if (tnir != NULL) {
++            struct emu_payload_var {
++               nir_variable *var;
++               unsigned offset;
++            } pvars[64];
++            unsigned pvar_count = 0;
++            unsigned payload_total_B = 0;
++            bool unsupported = false;
++            nir_variable *pvar;
++            nir_foreach_variable_with_modes(
++               pvar, tnir, nir_var_mem_shared | nir_var_mem_task_payload) {
++               if (pvar_count >= ARRAY_SIZE(pvars)) {
++                  unsupported = true;
++                  break;
++               }
++               pvars[pvar_count].var = pvar;
++               pvars[pvar_count].offset =
++                  align(payload_total_B, emu_type_align_B(pvar->type));
++               payload_total_B = pvars[pvar_count].offset +
++                                 emu_type_size_B(pvar->type);
++               pvar_count++;
++            }
++            unsigned payload_stride = align(payload_total_B, 16);
++            if (payload_stride == 0)
++               payload_stride = 16;
++            if (payload_stride > EMU_SCRATCH_PAYLOAD_CAP_B)
++               unsupported = true;
++
++            nir_function_impl *timpl = nir_shader_get_entrypoint(tnir);
++            if (!unsupported && timpl != NULL) {
++               nir_foreach_block(block, timpl) {
++                  nir_foreach_instr(instr, block) {
++                     if (instr->type != nir_instr_type_intrinsic)
++                        continue;
++                     nir_intrinsic_instr *intr =
++                        nir_instr_as_intrinsic(instr);
++                     const char *name =
++                        nir_intrinsic_infos[intr->intrinsic].name;
++                     if (strstr(name, "subgroup") ||
++                         strstr(name, "shuffle") || strstr(name, "ballot") ||
++                         strstr(name, "read_invocation") ||
++                         strstr(name, "quad") ||
++                         strcmp(name, "load_task_payload") == 0 ||
++                         strcmp(name, "store_task_payload") == 0 ||
++                         strcmp(name, "task_payload_atomic") == 0 ||
++                         strcmp(name, "task_payload_atomic_swap") == 0)
++                        unsupported = true;
++                  }
++               }
++            }
++
++            if (!unsupported) {
++               nir_builder b = nir_builder_create(timpl);
++               nir_foreach_block_reverse_safe(block, timpl) {
++                  nir_foreach_instr_reverse_safe(instr, block) {
++                     b.cursor = nir_before_instr(instr);
++                     if (instr->type != nir_instr_type_intrinsic)
++                        continue;
++                     nir_intrinsic_instr *intr =
++                        nir_instr_as_intrinsic(instr);
++                     switch (intr->intrinsic) {
++                     case nir_intrinsic_store_deref:
++                     case nir_intrinsic_load_deref: {
++                        const bool is_store =
++                           intr->intrinsic == nir_intrinsic_store_deref;
++                        nir_deref_instr *orig =
++                           nir_src_as_deref(intr->src[0]);
++                        nir_variable *orig_var = orig ?
++                           nir_deref_instr_get_variable(orig) : NULL;
++                        unsigned var_off = 0;
++                        bool is_payload = false;
++                        for (unsigned i = 0; i < pvar_count; i++) {
++                           if (pvars[i].var == orig_var) {
++                              var_off = pvars[i].offset;
++                              is_payload = true;
++                              break;
++                           }
++                        }
++                        if (!is_payload)
++                           break;
++                        nir_def *slot =
++                           nir_iadd_imm(&b, nir_load_mesh_scratch_address(&b),
++                                        EMU_SCRATCH_PAYLOAD_OFF + var_off);
++                        slot = nir_iadd(
++                           &b, slot,
++                           nir_imul_imm(&b, nir_u2u64(&b, emu_wg_linear(&b)),
++                                        payload_stride));
++                        nir_def *addr =
++                           emu_scratch_addr_from_base(&b, slot, orig,
++                                                      orig_var->type);
++                        if (addr == NULL) {
++                           unsupported = true;
++                           break;
++                        }
++                        if (is_store) {
++                           unsigned mask =
++                              nir_intrinsic_write_mask(intr);
++                           nir_def *value = intr->src[1].ssa;
++                           if (mask !=
++                               BITFIELD_MASK(value->num_components)) {
++                              unsupported = true;
++                              break;
++                           }
++                           nir_store_global(&b, value, addr,
++                                            .align_mul = 4,
++                                            .write_mask = mask);
++                           nir_instr_remove(&intr->instr);
++                        } else {
++                           const struct glsl_type *t = orig->type;
++                           nir_def *val = nir_load_global(
++                              &b, glsl_get_vector_elements(t),
++                              glsl_base_type_get_bit_size(
++                                 glsl_get_base_type(t)),
++                              addr, .align_mul = 4);
++                           nir_def_replace(&intr->def, val);
++                        }
++                        break;
++                     }
++                     case nir_intrinsic_launch_mesh_workgroups:
++                     case nir_intrinsic_launch_mesh_workgroups_with_payload_deref: {
++                        nir_push_if(&b, nir_ieq_imm(
++                                           &b,
++                                           nir_load_local_invocation_index(&b),
++                                           0));
++                        nir_def *dims = intr->src[0].ssa;
++                        nir_def *slot_addr =
++                           nir_iadd_imm(&b, nir_load_mesh_scratch_address(&b),
++                                        EMU_SCRATCH_DIMS_OFF);
++                        slot_addr = nir_iadd(
++                           &b, slot_addr,
++                           nir_imul_imm(&b, nir_u2u64(&b, emu_wg_linear(&b)),
++                                        16));
++                        nir_store_global(&b, dims, slot_addr,
++                                         .align_mul = 4,
++                                         .write_mask = 0x7);
++                        nir_def *total = nir_imul(
++                           &b, nir_imul(&b, nir_channel(&b, dims, 0),
++                                        nir_channel(&b, dims, 1)),
++                           nir_channel(&b, dims, 2));
++                        nir_global_atomic(
++                           &b, 32, nir_load_mesh_scratch_address(&b), total,
++                           .atomic_op = nir_atomic_op_iadd);
++                        nir_pop_if(&b, NULL);
++                        nir_instr_remove(&intr->instr);
++                        break;
++                     }
++                     default:
++                        break;
++                     }
++                     if (unsupported)
++                        break;
++                  }
++                  if (unsupported)
++                     break;
++               }
++            }
++
++            if (!unsupported) {
++               tnir->info.stage = MESA_SHADER_COMPUTE;
++               tnir->info.shared_size = 0;
++
++               blake3_hash cs_key;
++               {
++                  struct mesa_blake3 ctx;
++                  _mesa_blake3_init(&ctx);
++                  _mesa_blake3_update(&ctx,
++                                      task_stage->precomp->cache_key,
++                                      sizeof(task_stage->precomp->cache_key));
++                  const unsigned char salt = 0x54;
++                  _mesa_blake3_update(&ctx, &salt, sizeof(salt));
++                  _mesa_blake3_final(&ctx, cs_key);
++               }
++               struct vk_pipeline_precomp_shader *cs_precomp =
++                  vk_pipeline_precomp_shader_create(
++                     device, cs_key, sizeof(cs_key),
++                     &task_stage->precomp->rs, tnir, 0, NULL);
++               if (cs_precomp == NULL) {
++                  ralloc_free(tnir);
++                  return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++               }
++               vk_pipeline_precomp_shader_unref(device,
++                                                task_stage->precomp);
++               task_stage->stage = MESA_SHADER_COMPUTE;
++               task_stage->precomp = cs_precomp;
++               memcpy(task_stage->precomp_key, cs_key,
++                      sizeof(task_stage->precomp_key));
++
++               /* Move the compute stage to the end and rebuild the
++                * partition layout: [geometry...][FS][COMPUTE] (or
++                * [geometry...][COMPUTE] without FS). */
++               struct vk_pipeline_stage tmp_stage = *task_stage;
++               memmove(&compile_info->stages[task_idx],
++                       &compile_info->stages[task_idx + 1],
++                       (compile_info->stage_count - task_idx - 1) *
++                          sizeof(*compile_info->stages));
++               compile_info->stages[compile_info->stage_count - 1] =
++                  tmp_stage;
++
++               uint32_t fs_idx = compile_info->stage_count;
++               for (uint32_t i = 0; i < compile_info->stage_count; i++) {
++                  if (compile_info->stages[i].stage ==
++                      MESA_SHADER_FRAGMENT)
++                     fs_idx = i;
++               }
++               if (fs_idx < compile_info->stage_count) {
++                  compile_info->part_count = 3;
++                  compile_info->partition[0] = 0;
++                  compile_info->partition[1] = fs_idx;
++                  compile_info->partition[2] = fs_idx + 1;
++                  compile_info->partition[3] = compile_info->stage_count;
++               } else {
++                  compile_info->part_count = 2;
++                  compile_info->partition[0] = 0;
++                  compile_info->partition[1] =
++                     compile_info->stage_count - 1;
++                  compile_info->partition[2] = compile_info->stage_count;
++               }
++               memset(compile_info->part_stages, 0,
++                      sizeof(compile_info->part_stages));
++               for (uint32_t i = 0; i < compile_info->part_count; i++) {
++                  for (uint32_t j = compile_info->partition[i];
++                       j < compile_info->partition[i + 1]; j++)
++                     compile_info->part_stages[i] |=
++                        mesa_to_vk_shader_stage(
++                           compile_info->stages[j].stage);
++               }
++               for (uint32_t i = 0; i < compile_info->stage_count; i++)
++                  compile_info->stage_to_index[compile_info->stages[i].stage] =
++                     i;
++            }
++            ralloc_free(tnir);
++         }
++      }
++   }
++
+ 
+    vk_graphics_pipeline_compute_shader_keys(compile_info, device,
+                                             pipeline_layout, pipeline_flags);
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -214,6 +214,11 @@
+    VkShaderStageFlags shaders_dirty;
+    struct nvk_shader *shaders[MESA_SHADER_MESH + 1];
+ 
++   /* Emulated task-as-compute shader of the bound mesh pipeline
++    * (pre-Turing GS emulation), dispatched at mesh-draw time.
++    * NULL for plain mesh and non-mesh pipelines. */
++   struct nvk_shader *mesh_task_shader;
++
+    struct nvk_cbuf_group {
+       uint16_t dirty;
+       struct nvk_cbuf cbufs[16];
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.c
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.c
+@@ -943,6 +943,12 @@
+    struct nvk_cmd_buffer *cmd = container_of(vk_cmd, struct nvk_cmd_buffer, vk);
+    struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
+ 
++   /* Graphics binds pass every graphics stage; compute binds pass
++    * exactly one.  Clear the emulated task shader on graphics
++    * binds so a plain pipeline cannot inherit a stale one. */
++   if (stage_count > 1)
++      cmd->state.gfx.mesh_task_shader = NULL;
++
+    for (uint32_t i = 0; i < stage_count; i++) {
+       struct nvk_shader *shader =
+          container_of(shaders[i], struct nvk_shader, vk);
+@@ -952,8 +958,13 @@
+                                     shader->info.crs_size);
+       }
+ 
+-      if (stages[i] == MESA_SHADER_COMPUTE ||
+-          stages[i] == MESA_SHADER_KERNEL)
++      if (stages[i] == MESA_SHADER_COMPUTE && stage_count > 1) {
++         /* Emulated task-as-compute stage of a mesh pipeline:
++          * stash it for draw-time dispatch instead of binding it
++          * as the compute shader (binding it breaks GS draws). */
++         cmd->state.gfx.mesh_task_shader = shader;
++      } else if (stages[i] == MESA_SHADER_COMPUTE ||
++                 stages[i] == MESA_SHADER_KERNEL)
+          nvk_cmd_bind_compute_shader(cmd, shader);
+       else
+          nvk_cmd_bind_graphics_shader(cmd, stages[i], shader);
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -5953,6 +5953,8 @@
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+ 
++   uint64_t scratch_addr = 0;
++   void *scratch_map = NULL;
+    if (nvk_cmd_buffer_3d_cls(cmd) < TURING_A) {
+       /* Allocate the mesh emulation scratch buffer and publish its
+        * address in the root table before flushing state (the flush
+@@ -5963,9 +5965,21 @@
+          vk_command_buffer_set_error(&cmd->vk, result);
+          return;
+       }
++      scratch_addr = scratch_mem->mem->va->addr;
++      scratch_map = scratch_mem->mem->map;
+       nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
+                                     mesh_scratch_addr,
+                                     scratch_mem->mem->va->addr);
++      if (cmd->state.gfx.mesh_task_shader != NULL) {
++         /* Task pipeline: the emulated task shader atomically
++          * accumulates the launched workgroup total at scratch+0
++          * and writes launch dims to per-workgroup slots at
++          * scratch+16.  Zero the header and preset the draw-count
++          * struct's instanceCount word (draw params are fetched
++          * from scratch+0 by the DRAW macro below). */
++         memset(scratch_map, 0, 4096);
++         ((uint32_t *)scratch_map)[1] = 1;
++      }
+    }
+ 
+    nvk_cmd_flush_gfx_state(cmd);
+@@ -5985,6 +5999,44 @@
+       P_INLINE_DATA(p, vk_to_nv9097_primitive_topology(
+                          VK_PRIMITIVE_TOPOLOGY_POINT_LIST));
+ 
++      if (cmd->state.gfx.mesh_task_shader != NULL) {
++         /* Run the emulated task-as-compute shader first: it
++          * writes payload slots, launch dims and the launched
++          * total to scratch.  Dispatch with an explicit root
++          * (mirrored graphics descriptor state) so the compute
++          * state is left untouched, then sync before the GS
++          * draw reads scratch. */
++         struct nvk_descriptor_state task_desc =
++            cmd->state.gfx.descriptors;
++         const uint32_t base_wg[3] = { 0, 0, 0 };
++         const uint32_t group_count[3] = { x, y, z };
++         nvk_descriptor_state_set_root_array(cmd, &task_desc,
++                                             cs.base_group, 0, 3, base_wg);
++         nvk_descriptor_state_set_root_array(cmd, &task_desc,
++                                             cs.group_count, 0, 3, group_count);
++         nvk_cmd_dispatch_with_root(cmd, cmd->state.gfx.mesh_task_shader,
++                                    task_desc.root, sizeof(task_desc.root),
++                                    x, y, z);
++
++         p = nvk_cmd_buffer_push(cmd, 2);
++         P_IMMD_WORD(p, NVA0C0, WAIT_FOR_IDLE, 0);
++         __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
++
++         /* Dims and draw params come from scratch (written by the
++          * task shader): slot 0 dims at +16, {total,1,0,0} at +0. */
++         p = nvk_cmd_buffer_push(cmd, 1);
++         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
++         nv_push_update_count(p, 3);
++         nvk_cmd_buffer_push_indirect(cmd, scratch_addr + 16, 12);
++
++         p = nvk_cmd_buffer_push(cmd, 2);
++         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
++         P_INLINE_DATA(p, 0 /* draw_index */);
++         nv_push_update_count(p, 4);
++         nvk_cmd_buffer_push_indirect(cmd, scratch_addr, 16);
++         return;
++      }
++
+       p = nvk_cmd_buffer_push(cmd, 4);
+       P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
+       P_INLINE_DATA(p, x);
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -728,7 +728,7 @@
+       .memoryUnmapReserve = true,
+ 
+       /* VK_EXT_mesh_shader */
+-      .taskShader = info->cls_eng3d >= TURING_A,
++      .taskShader = info->cls_eng3d >= MAXWELL_A,
+       .meshShader = info->cls_eng3d >= MAXWELL_A,
+       .multiviewMeshShader = info->cls_eng3d >= TURING_A,
+       .primitiveFragmentShadingRateMeshShader = info->cls_eng3d >= TURING_A,
