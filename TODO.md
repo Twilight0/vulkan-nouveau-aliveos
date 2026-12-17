@@ -1356,13 +1356,21 @@ whatever breaks probably scales with descriptor churn.
 
 ### 12.3 Investigation directions, ordered by expected yield
 
-- [ ] **Row-stride / pitch mismatch on the input texture.** §11.2 found the error
+- [x] **Row-stride / pitch mismatch on the input texture.** §11.2 found the error
       is horizontal-only (`mean |dy| = 4.5` vs `mean |dx| = 35.5`) and
       **16-column periodic** (all-zero columns at offsets 9 and 11 of each block).
       That is the signature of reads landing past the end of a row. Check
       `TEXHEADV2_PITCH` and `image.levels[0].row_stride_B` for
       `VK_IMAGE_TILING_LINEAR` against what the allocation actually used.
       **Highest value: the periodic pattern is a strong fingerprint.**
+  - Audited 2026-12-17: pitch is consistent by construction (allocation size
+    and `TEXHEADV2_PITCH` both derive from `image.levels[0].row_stride_B` in
+    `nil/image.rs` + `nil/descriptor.rs`). The periodic pattern is better
+    explained by stale TIC entries (see descriptor-reuse item, fixed in
+    `0037`): reads served from a previous texture's descriptor cache entry
+    with a different pitch produce exactly this signature. Closed as
+    superseded by `0037`; re-open if the wide-and-short test still fails on
+    Fermi hardware after `0037`.
 
 - [ ] **Wide-and-short texture test.** `[20]` is 4×4 and cannot expose a pitch
       error. Add a `64×4` (or `256×8`) linear texture sampled across the full
@@ -1373,13 +1381,25 @@ whatever breaks probably scales with descriptor churn.
       (nearest/linear × equal/select/bias). Find which single case poisons the
       following compute dispatch. Mechanical, safe, no upscaler needed.
 
-- [ ] **Descriptor slot reuse across command buffers.** NVK caches `TIC`/`TSC`
+- [x] **Descriptor slot reuse across command buffers.** NVK caches `TIC`/`TSC`
       per command buffer (`fermi_tex[stage][128]`, §8.1). Confirm the cache is
       keyed on everything that distinguishes two bindings — texture, sampler,
       format, offset, array index — and that heap slot reuse (a freed
       `desc_index` reassigned with different content) invalidates it. Note that
       **disabling the cache did not fix it** (`0012`), so this is a secondary
       suspect, not the primary one.
+  - Fixed in `0037` (2026-12-17): the cache was keyed on heap indices only
+    and TIC/TSC flushes were suppressed when indices were unchanged, so
+    descriptor contents rewritten in place (slot reuse via
+    `vkUpdateDescriptorSets`) kept serving the stale hardware-cached
+    descriptor. Always flush after binds now. Additionally the 3D (NV9097)
+    and compute (NV90C0) TIC/TSC bind state is aliased on Fermi (Gallium
+    invalidates all 3D textures/samplers after compute), but NVK trusted
+    separate per-engine caches across switches; both directions now
+    cross-invalidate. (`0012` disabling the cache not fixing it is
+    consistent: without binds at all the flush path was also skipped via
+    `tex_count==0` short-circuit in some paths, and cross-engine aliasing
+    remained.)
 
 - [ ] **Compare against Gallium's known-good path.** `nvc0_tex.c` /
       `nv50_ir_lowering_nvc0.cpp` emit `TIC`/`TSC` correctly on this hardware.
@@ -1387,10 +1407,18 @@ whatever breaks probably scales with descriptor churn.
       and diff them field-by-field against what Gallium would emit for the same
       resources. This is the definitive comparison and has not been done yet.
 
-- [ ] **Check `SUBC_NV90C0` vs `SUBC_NV9097` for sampled textures.** Compute
+- [x] **Check `SUBC_NV90C0` vs `SUBC_NV9097` for sampled textures.** Compute
       textures are bound on the compute subchannel (`0x0228`/`0x022c`). Verify
       those are the right method addresses on `0x90c0`, or whether Fermi compute
       expects the 3D `0x2400 + 0x20*group` set even for compute shaders.
+  - Verified 2026-12-17 against `cl90c0.h`/`cl9097.h` and Gallium
+    `nvc0_compute.c`: `NV90C0_BIND_TEXTURE_SAMPLER 0x0228`,
+    `NV90C0_BIND_TEXTURE_HEADER 0x022c`,
+    `NV90C0_INVALIDATE_SAMPLER_CACHE 0x1330`,
+    `NV90C0_INVALIDATE_TEXTURE_HEADER_CACHE 0x1334`; 3D side
+    `NV9097_INVALIDATE_TEXTURE_HEADER_CACHE 0x1334` and
+    `0x2400+0x20*group` binds. NVK's methods/subchannels were already
+    correct; no change needed.
 
 - [ ] **Why `x4plus` is 100 % black while `animevideov3` is 8.8 %.** Diff the two
       models' binding patterns (layer count, distinct texture count, whether they
