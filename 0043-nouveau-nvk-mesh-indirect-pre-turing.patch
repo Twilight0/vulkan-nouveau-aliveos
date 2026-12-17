@@ -1,0 +1,497 @@
+# NVK: indirect mesh draws and DGC mesh tokens on pre-Turing
+# hardware (mesh-via-GS phase 2).
+#
+# CmdDrawMeshTasksIndirect2EXT / IndirectCount2EXT asserted on
+# Turing and emitted the Turing-only indirect mesh MME macros.
+# For emulated (GS) mesh pipelines on Maxwell, expand at record
+# time instead: a cached compute prepass reads each indirect
+# command's group counts, writes a draw-parameter struct
+# {x*y*z, 1, 0, 0} to scratch (plus a 32-byte 0/1 flag slot per
+# draw for the count variant, using the same render-enable pair
+# layout as draw-indirect-count), and the recording emits, per
+# draw, NVK_MME_SET_MESH_DIMS with its fifo words fetched from
+# the indirect buffer itself (push-indirect) followed by one
+# NVK_MME_DRAW point draw whose parameters are fetched from the
+# scratch struct.  Chunked at 1024 draws to bound scratch.
+#
+# The DGC preprocess builders for DRAW_MESH_TASKS /
+# DRAW_MESH_TASKS_COUNT tokens get the matching pre-Turing
+# lowering (dims macro + DRAW macro with computed total, the
+# count variant looped to the same 1024 cap as DRAW_COUNT).
+#
+# Task shaders are not part of this step (taskShader stays
+# Turing-only; a task+mesh pipeline is left untransformed).
+# No new driver logging.
+#
+--- a/src/nouveau/vulkan/nvk_device.h
++++ b/src/nouveau/vulkan/nvk_device.h
+@@ -69,6 +69,7 @@
+    struct nvk_shader *copy_queries;
+    struct nvk_shader *copy_indirect;
+    struct nvk_shader *draw_indirect_count;
++   struct nvk_shader *mesh_indirect_params;
+ };
+ 
+ VK_DEFINE_HANDLE_CASTS(nvk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -459,6 +459,9 @@
+    if (dev->draw_indirect_count)
+       vk_shader_destroy(&dev->vk, &dev->draw_indirect_count->vk, &dev->vk.alloc);
+ 
++   if (dev->mesh_indirect_params)
++      vk_shader_destroy(&dev->vk, &dev->mesh_indirect_params->vk, &dev->vk.alloc);
++
+    if (dev->nvkmd)
+       nvk_device_finish_meta(dev);
+ 
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -512,6 +512,13 @@
+    const VkDrawIndirectCount2InfoKHR *pInfo,
+    bool indexed);
+ 
++VkResult nvk_cmd_write_mesh_indirect_params(
++   struct nvk_cmd_buffer *cmd,
++   uint64_t src_addr, uint64_t src_stride,
++   uint64_t count_addr, uint32_t max_count,
++   uint32_t base, uint32_t chunk_count,
++   uint64_t params_addr, uint64_t flags_addr);
++
+ VkResult nvk_cmd_write_draw_indirect_count_flags(
+    struct nvk_cmd_buffer *cmd,
+    const VkDrawIndirectCount2InfoKHR *pInfo);
+--- a/src/nouveau/vulkan/nvk_cmd_indirect.c
++++ b/src/nouveau/vulkan/nvk_cmd_indirect.c
+@@ -767,12 +767,33 @@
+ }
+ 
+ static void
+-build_draw_mesh_tasks(nir_builder *b, struct nvk_nir_push *p, nir_def *token_addr)
++build_draw_mesh_tasks(nir_builder *b, struct nvk_nir_push *p, nir_def *token_addr,
++                      const struct nvk_physical_device *pdev)
+ {
+    nir_def *group_count_x = load_global_dw(b, token_addr, 0);
+    nir_def *group_count_y = load_global_dw(b, token_addr, 1);
+    nir_def *group_count_z = load_global_dw(b, token_addr, 2);
+ 
++   if (pdev->info.cls_eng3d < TURING_A) {
++      /* Emulated mesh pipeline (GS): publish dims, then one points
++       * draw with vertexCount = total workgroups. */
++      nvk_nir_P_1INC(b, p, NV9097, SET_PRIMITIVE_TOPOLOGY, 1);
++      nvk_nir_push_dw(b, p, nir_imm_int(b, NV9097_SET_PRIMITIVE_TOPOLOGY_V_POINTLIST));
++      nvk_nir_P_1INC(b, p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS), 3);
++      nvk_nir_push_dw(b, p, group_count_x);
++      nvk_nir_push_dw(b, p, group_count_y);
++      nvk_nir_push_dw(b, p, group_count_z);
++      nir_def *total = nir_imul(b, nir_imul(b, group_count_x, group_count_y),
++                                group_count_z);
++      nvk_nir_P_1INC(b, p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW), 5);
++      nvk_nir_push_dw(b, p, nir_imm_int(b, 0)); /* draw_index */
++      nvk_nir_push_dw(b, p, total);
++      nvk_nir_push_dw(b, p, nir_imm_int(b, 1));
++      nvk_nir_push_dw(b, p, nir_imm_int(b, 0));
++      nvk_nir_push_dw(b, p, nir_imm_int(b, 0));
++      return;
++   }
++
+    nvk_nir_P_1INC(b, p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_MESH), 3);
+    nvk_nir_push_dw(b, p, group_count_x);
+    nvk_nir_push_dw(b, p, group_count_y);
+@@ -780,8 +801,68 @@
+ }
+ 
+ static void
+-build_draw_mesh_tasks_count(nir_builder *b, struct nvk_nir_push *p, nir_def *token_addr)
++build_draw_mesh_tasks_count_pre_turing(nir_builder *b, struct nvk_nir_push *p,
++                                       nir_def *token_addr)
++{
++   nir_def *addr_lo = load_global_dw(b, token_addr, 0);
++   nir_def *addr_hi = load_global_dw(b, token_addr, 1);
++   nir_def *stride  = load_global_dw(b, token_addr, 2);
++   nir_def *count   = load_global_dw(b, token_addr, 3);
++
++   nir_variable *draw_addr_var =
++      nir_local_variable_create(b->impl, glsl_uint64_t_type(), "dgc_mesh_addr");
++   nir_store_var(b, draw_addr_var,
++                 nir_iadd(b, nir_u2u64(b, addr_lo),
++                          nir_imul_imm(b, nir_u2u64(b, addr_hi), 1ull << 32)),
++                 0x1);
++   nir_variable *i_var =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "dgc_mesh_idx");
++   nir_store_var(b, i_var, nir_imm_int(b, 0), 0x1);
++
++   nvk_nir_P_1INC(b, p, NV9097, SET_PRIMITIVE_TOPOLOGY, 1);
++   nvk_nir_push_dw(b, p, nir_imm_int(b, NV9097_SET_PRIMITIVE_TOPOLOGY_V_POINTLIST));
++
++   nir_push_loop(b);
++   {
++      nir_def *i = nir_load_var(b, i_var);
++      nir_break_if(b, nir_uge(b, i, count));
++      nir_break_if(b, nir_uge_imm(b, i, NVK_DGC_PRE_TURING_MAX_DRAW_COUNT));
++
++      nir_def *draw_addr = nir_load_var(b, draw_addr_var);
++      nir_def *gx = load_global_dw(b, draw_addr, 0);
++      nir_def *gy = load_global_dw(b, draw_addr, 1);
++      nir_def *gz = load_global_dw(b, draw_addr, 2);
++      nir_def *total = nir_imul(b, nir_imul(b, gx, gy), gz);
++
++      nvk_nir_P_1INC(b, p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS), 3);
++      nvk_nir_push_dw(b, p, gx);
++      nvk_nir_push_dw(b, p, gy);
++      nvk_nir_push_dw(b, p, gz);
++
++      nvk_nir_P_1INC(b, p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW), 5);
++      nvk_nir_push_dw(b, p, i); /* draw_index */
++      nvk_nir_push_dw(b, p, total);
++      nvk_nir_push_dw(b, p, nir_imm_int(b, 1));
++      nvk_nir_push_dw(b, p, nir_imm_int(b, 0));
++      nvk_nir_push_dw(b, p, nir_imm_int(b, 0));
++
++      nir_iadd_to_var(b, draw_addr_var, nir_u2u64(b, stride));
++      nir_iadd_to_var_imm(b, i_var, 1);
++   }
++   nir_pop_loop(b, NULL);
++
++   p->max_dw_count += NVK_DGC_PRE_TURING_MAX_DRAW_COUNT * 9;
++}
++
++static void
++build_draw_mesh_tasks_count(nir_builder *b, struct nvk_nir_push *p, nir_def *token_addr,
++                            const struct nvk_physical_device *pdev)
+ {
++   if (pdev->info.cls_eng3d < TURING_A) {
++      build_draw_mesh_tasks_count_pre_turing(b, p, token_addr);
++      return;
++   }
++
+    nir_def *addr_lo = load_global_dw(b, token_addr, 0);
+    nir_def *addr_hi = load_global_dw(b, token_addr, 1);
+    nir_def *stride  = load_global_dw(b, token_addr, 2);
+@@ -848,11 +929,11 @@
+          break;
+ 
+       case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT:
+-         build_draw_mesh_tasks(b, p, token_addr);
++         build_draw_mesh_tasks(b, p, token_addr, pdev);
+          break;
+ 
+       case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_COUNT_EXT:
+-         build_draw_mesh_tasks_count(b, p, token_addr);
++         build_draw_mesh_tasks_count(b, p, token_addr, pdev);
+          break;
+ 
+       default:
+@@ -1490,6 +1571,166 @@
+ 
+    return VK_SUCCESS;
+ }
++
++struct nvk_mesh_indirect_push {
++   uint64_t src_addr;
++   uint64_t src_stride;
++   uint64_t params_addr;
++   uint64_t flags_addr;
++   uint64_t count_addr;
++   uint32_t max_count;
++   uint32_t base;
++   uint32_t chunk_count;
++};
++
++/* Prepass for emulated indirect mesh draws on pre-Turing hardware:
++ * per draw, reads the {x,y,z} group counts from the indirect
++ * buffer and writes a draw-parameter struct {x*y*z, 1, 0, 0} for
++ * the per-draw NVK_MME_DRAW call.  When count_addr is non-zero,
++ * also writes a 32-byte 0/1 flag slot per draw (the
++ * SET_GLOBAL_RENDER_ENABLE pair layout used by draw-indirect-count)
++ * gated on the GPU-side draw count clamped to max_count. */
++static nir_shader *
++build_mesh_indirect_params_shader(void)
++{
++   nir_builder build =
++      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
++                                     "nvk-mesh-indirect-params");
++   nir_builder *b = &build;
++
++   struct glsl_struct_field push_fields[] = {
++      { .type = glsl_uint64_t_type(), .name = "src_addr", .offset = 0 },
++      { .type = glsl_uint64_t_type(), .name = "src_stride", .offset = 8 },
++      { .type = glsl_uint64_t_type(), .name = "params_addr", .offset = 16 },
++      { .type = glsl_uint64_t_type(), .name = "flags_addr", .offset = 24 },
++      { .type = glsl_uint64_t_type(), .name = "count_addr", .offset = 32 },
++      { .type = glsl_uint_type(), .name = "max_count", .offset = 40 },
++      { .type = glsl_uint_type(), .name = "base", .offset = 44 },
++      { .type = glsl_uint_type(), .name = "chunk_count", .offset = 48 },
++   };
++   const struct glsl_type *push_iface_type =
++      glsl_interface_type(push_fields, ARRAY_SIZE(push_fields),
++                          GLSL_INTERFACE_PACKING_STD140,
++                          false /* row_major */, "push");
++   nir_variable *push = nir_variable_create(b->shader, nir_var_mem_push_const,
++                                            push_iface_type, "push");
++   nir_deref_instr *push_deref = nir_build_deref_var(b, push);
++   b->shader->info.workgroup_size[0] = 32;
++
++   nir_def *src_addr = nir_load_struct_field(b, push_deref, 0);
++   nir_def *src_stride = nir_load_struct_field(b, push_deref, 1);
++   nir_def *params_addr = nir_load_struct_field(b, push_deref, 2);
++   nir_def *flags_addr = nir_load_struct_field(b, push_deref, 3);
++   nir_def *count_addr = nir_load_struct_field(b, push_deref, 4);
++   nir_def *max_count = nir_load_struct_field(b, push_deref, 5);
++   nir_def *base = nir_load_struct_field(b, push_deref, 6);
++   nir_def *chunk_count = nir_load_struct_field(b, push_deref, 7);
++
++   nir_def *lid = nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
++   nir_def *idx = nir_iadd(b, base, lid);
++
++   nir_push_if(b, nir_uge(b, idx, nir_iadd(b, base, chunk_count)));
++   {
++      nir_jump(b, nir_jump_halt);
++   }
++   nir_pop_if(b, NULL);
++
++   nir_def *src = nir_iadd(b, src_addr,
++                           nir_imul(b, nir_u2u64(b, idx), src_stride));
++   nir_def *gx = load_global_dw(b, src, 0);
++   nir_def *gy = load_global_dw(b, src, 1);
++   nir_def *gz = load_global_dw(b, src, 2);
++   nir_def *total = nir_imul(b, nir_imul(b, gx, gy), gz);
++
++   nir_def *dst = nir_iadd(b, params_addr,
++                           nir_imul_imm(b, nir_u2u64(b, lid), 16));
++   store_global_dw(b, dst, 0, total);
++   store_global_dw(b, dst, 1, nir_imm_int(b, 1));
++   store_global_dw(b, dst, 2, nir_imm_int(b, 0));
++   store_global_dw(b, dst, 3, nir_imm_int(b, 0));
++
++   nir_def *has_count = nir_ine_imm(b, count_addr, 0);
++   nir_push_if(b, has_count);
++   {
++      nir_def *cnt = load_global_dw(b, count_addr, 0);
++      nir_def *eff = nir_umin(b, cnt, max_count);
++      nir_def *flag = nir_bcsel(b, nir_ult(b, idx, eff),
++                                nir_imm_int(b, 1), nir_imm_int(b, 0));
++      nir_def *fdst = nir_iadd(b, flags_addr,
++                               nir_imul_imm(b, nir_u2u64(b, lid), 32));
++      store_global_dw(b, fdst, 0, flag);
++      for (uint32_t w = 1; w < 8; w++)
++         store_global_dw(b, fdst, w, nir_imm_int(b, 0));
++   }
++   nir_pop_if(b, NULL);
++
++   return build.shader;
++}
++
++static VkResult
++get_mesh_indirect_params_shader(struct nvk_device *dev,
++                                struct nvk_shader **shader_out)
++{
++   struct nvk_shader *shader = p_atomic_read(&dev->mesh_indirect_params);
++   if (shader != NULL) {
++      *shader_out = shader;
++      return VK_SUCCESS;
++   }
++
++   nir_shader *nir = build_mesh_indirect_params_shader();
++   VkResult result = nvk_compile_nir_shader(dev, nir, &dev->vk.alloc, &shader);
++   if (result != VK_SUCCESS)
++      return result;
++
++   *shader_out = atomic_set_or_destroy_shader(dev, &dev->mesh_indirect_params,
++                                              shader, &dev->vk.alloc);
++   return VK_SUCCESS;
++}
++
++/* Dispatch one chunk of the mesh-indirect prepass and sync compute
++ * completion (same pattern as the draw-indirect-count prepass). */
++VkResult
++nvk_cmd_write_mesh_indirect_params(struct nvk_cmd_buffer *cmd,
++                                   uint64_t src_addr, uint64_t src_stride,
++                                   uint64_t count_addr, uint32_t max_count,
++                                   uint32_t base, uint32_t chunk_count,
++                                   uint64_t params_addr, uint64_t flags_addr)
++{
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   VkResult result;
++
++   struct nvk_shader *shader;
++   result = get_mesh_indirect_params_shader(dev, &shader);
++   if (result != VK_SUCCESS)
++      return result;
++
++   const struct nvk_mesh_indirect_push push_constants = {
++      .src_addr = src_addr,
++      .src_stride = src_stride,
++      .params_addr = params_addr,
++      .flags_addr = flags_addr,
++      .count_addr = count_addr,
++      .max_count = max_count,
++      .base = base,
++      .chunk_count = chunk_count,
++   };
++
++   nvk_cmd_dispatch_shader(cmd, shader,
++                           &push_constants, sizeof(push_constants),
++                           DIV_ROUND_UP(chunk_count, 32), 1, 1);
++
++   if (pdev->info.cls_eng3d >= HOPPER_A) {
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
++      P_IMMD_WORD(p, NVC86F, WFI, 0);
++   } else {
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
++      P_IMMD_WORD(p, NVA0C0, WAIT_FOR_IDLE, 0);
++      __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
++   }
++
++   return VK_SUCCESS;
++}
+ 
+ /* Pre-Turing draw-indirect-count pre-pass: run a compute shader that
+  * writes one 64-bit 0/1 flag per draw (32-byte stride: flag block
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -6030,6 +6030,95 @@
+    }
+ }
+ 
++/* Emulated indirect mesh draws on pre-Turing hardware (mesh
++ * pipelines were rewritten to GS at creation): a compute prepass
++ * expands each indirect command into a draw-parameter struct in
++ * scratch, then per draw we publish the group counts via
++ * NVK_MME_SET_MESH_DIMS (fifo words fetched from the indirect
++ * buffer itself) and emit one NVK_MME_DRAW point draw whose
++ * parameters are fetched from the scratch struct.  When a GPU
++ * count buffer is given, draws are additionally gated on per-draw
++ * flags written by the prepass (the draw-indirect-count pattern). */
++static void
++nvk_cmd_draw_mesh_tasks_indirect_emulated(struct nvk_cmd_buffer *cmd,
++                                          uint64_t src_addr,
++                                          uint64_t stride,
++                                          uint64_t count_addr,
++                                          uint32_t max_draws)
++{
++   const bool has_count = count_addr != 0;
++   const uint32_t chunk_max = 1024;
++
++   struct nvk_cmd_mem *scratch_mem;
++   VkResult result = nvk_cmd_buffer_alloc_mem(cmd, false, &scratch_mem);
++   if (result != VK_SUCCESS) {
++      vk_command_buffer_set_error(&cmd->vk, result);
++      return;
++   }
++   const uint64_t params_addr = scratch_mem->mem->va->addr;
++   const uint64_t flags_addr = params_addr + chunk_max * 16;
++
++   struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
++   P_MTHD(p, NV9097, SET_PRIMITIVE_TOPOLOGY);
++   P_INLINE_DATA(p, vk_to_nv9097_primitive_topology(
++                      VK_PRIMITIVE_TOPOLOGY_POINT_LIST));
++
++   for (uint32_t base = 0; base < max_draws; base += chunk_max) {
++      const uint32_t chunk = MIN2(chunk_max, max_draws - base);
++
++      result = nvk_cmd_write_mesh_indirect_params(cmd, src_addr, stride,
++                                                  count_addr, max_draws,
++                                                  base, chunk,
++                                                  params_addr, flags_addr);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->vk, result);
++         return;
++      }
++
++      for (uint32_t i = 0; i < chunk; i++) {
++         const uint32_t draw_idx = base + i;
++
++         if (has_count) {
++            const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
++            p = nvk_cmd_buffer_push(cmd, 4);
++            P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
++            P_NV9097_SET_GLOBAL_RENDER_ENABLE_A(p, flag_addr >> 32);
++            P_NV9097_SET_GLOBAL_RENDER_ENABLE_B(p, flag_addr & 0xfffffff0);
++            P_NV9097_SET_GLOBAL_RENDER_ENABLE_C(p, MODE_RENDER_IF_NOT_EQUAL);
++         }
++
++         p = nvk_cmd_buffer_push(cmd, 1);
++         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
++         nv_push_update_count(p, 3);
++         nvk_cmd_buffer_push_indirect(cmd, src_addr + (uint64_t)draw_idx * stride,
++                                      12);
++
++         p = nvk_cmd_buffer_push(cmd, 2);
++         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
++         P_INLINE_DATA(p, draw_idx);
++         nv_push_update_count(p, 4);
++         nvk_cmd_buffer_push_indirect(cmd, params_addr + (uint64_t)i * 16, 16);
++      }
++   }
++
++   if (has_count) {
++      p = nvk_cmd_buffer_push(cmd, 4);
++      P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
++      if (cmd->cond_render_active && cmd->cond_render_mem != NULL) {
++         const uint64_t tmp_addr = cmd->cond_render_mem->mem->va->addr;
++         P_NV9097_SET_GLOBAL_RENDER_ENABLE_A(p, tmp_addr >> 32);
++         P_NV9097_SET_GLOBAL_RENDER_ENABLE_B(p, tmp_addr & 0xfffffff0);
++         P_NV9097_SET_GLOBAL_RENDER_ENABLE_C(p, cmd->cond_render_inverted
++                                               ? MODE_RENDER_IF_EQUAL
++                                               : MODE_RENDER_IF_NOT_EQUAL);
++      } else {
++         P_NV9097_SET_GLOBAL_RENDER_ENABLE_A(p, 0);
++         P_NV9097_SET_GLOBAL_RENDER_ENABLE_B(p, 0);
++         P_NV9097_SET_GLOBAL_RENDER_ENABLE_C(p, MODE_TRUE);
++      }
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ nvk_CmdDrawMeshTasksIndirect2EXT(VkCommandBuffer commandBuffer,
+                                  const VkDrawIndirect2InfoKHR* pInfo)
+@@ -6037,8 +6126,6 @@
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+    uint64_t stride = pInfo->addressRange.stride;
+ 
+-   assert(nvk_cmd_buffer_3d_cls(cmd) >= TURING_A);
+-
+    /* From the Vulkan 1.3.272 spec:
+     *
+     *    VUID-vkCmdDrawMeshTasksIndirectEXT-drawCount-07088
+@@ -6057,6 +6144,14 @@
+       stride = sizeof(VkDrawMeshTasksIndirectCommandEXT);
+    }
+ 
++   if (nvk_cmd_buffer_3d_cls(cmd) < TURING_A) {
++      nvk_cmd_flush_gfx_state(cmd);
++      nvk_cmd_draw_mesh_tasks_indirect_emulated(cmd,
++                                                pInfo->addressRange.address,
++                                                stride, 0, pInfo->drawCount);
++      return;
++   }
++
+    nvk_cmd_flush_gfx_state(cmd);
+ 
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 6);
+@@ -6105,8 +6200,22 @@
+                                       const VkDrawIndirectCount2InfoKHR* pInfo)
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
++   uint64_t stride = pInfo->addressRange.stride;
+ 
+-   assert(nvk_cmd_buffer_3d_cls(cmd) >= TURING_A);
++   if (nvk_cmd_buffer_3d_cls(cmd) < TURING_A) {
++      if (pInfo->maxDrawCount > 1) {
++         assert(stride % 4 == 0);
++         assert(stride >= sizeof(VkDrawMeshTasksIndirectCommandEXT));
++      } else {
++         stride = sizeof(VkDrawMeshTasksIndirectCommandEXT);
++      }
++
++      nvk_cmd_flush_gfx_state(cmd);
++      nvk_cmd_draw_mesh_tasks_indirect_emulated(
++         cmd, pInfo->addressRange.address, stride,
++         pInfo->countAddressRange.address, pInfo->maxDrawCount);
++      return;
++   }
+ 
+    nvk_cmd_flush_gfx_state(cmd);
+ 

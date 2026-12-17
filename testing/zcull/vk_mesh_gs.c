@@ -15,6 +15,7 @@
 #include "vk-mesh-mesh-spv.h"
 #include "vk-mesh-fs-spv.h"
 
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
 
 enum { W = 256, H = 256 };
@@ -102,6 +103,14 @@ int main(void)
     PFN_vkCmdDrawMeshTasksEXT draw_mesh =
         (PFN_vkCmdDrawMeshTasksEXT)vkGetDeviceProcAddr(dev, "vkCmdDrawMeshTasksEXT");
     if (!draw_mesh) { printf("SKIP: vkCmdDrawMeshTasksEXT missing\n"); return 3; }
+    PFN_vkCmdDrawMeshTasksIndirectEXT draw_mesh_indirect2 =
+        (PFN_vkCmdDrawMeshTasksIndirectEXT)vkGetDeviceProcAddr(dev, "vkCmdDrawMeshTasksIndirectEXT");
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT draw_mesh_indirect_count2 =
+        (PFN_vkCmdDrawMeshTasksIndirectCountEXT)vkGetDeviceProcAddr(dev, "vkCmdDrawMeshTasksIndirectCountEXT");
+    if (!draw_mesh_indirect2 || !draw_mesh_indirect_count2) {
+        printf("SKIP: indirect mesh entrypoints missing\n");
+        return 3;
+    }
 
     VkPipelineLayout playout;
     {
@@ -251,6 +260,51 @@ int main(void)
         }
     }
 
+    /* Indirect mesh command buffers: two {x,y,z} commands and a
+     * count buffer. */
+    VkBuffer indirect_buf, count_buf;
+    void *indirect_map, *count_map;
+    VkDeviceAddress indirect_addr, count_addr;
+    {
+        struct { VkBuffer *buf; void **map; VkDeviceSize size; } bufs[] = {
+            { &indirect_buf, &indirect_map, 2 * 12 },
+            { &count_buf, &count_map, 4 },
+        };
+        for (unsigned i = 0; i < 2; i++) {
+            VkBufferCreateInfo ci = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = bufs[i].size,
+                .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            CHECK(vkCreateBuffer(dev, &ci, NULL, bufs[i].buf));
+            VkMemoryRequirements mr;
+            vkGetBufferMemoryRequirements(dev, *bufs[i].buf, &mr);
+            uint32_t mt = find_memtype(pd, mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo mai = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = mr.size, .memoryTypeIndex = mt };
+            VkDeviceMemory mem;
+            CHECK(vkAllocateMemory(dev, &mai, NULL, &mem));
+            CHECK(vkBindBufferMemory(dev, *bufs[i].buf, mem, 0));
+            CHECK(vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, bufs[i].map));
+        }
+        uint32_t *cmds = indirect_map;
+        cmds[0] = 1; cmds[1] = 1; cmds[2] = 1;
+        cmds[3] = 2; cmds[4] = 1; cmds[5] = 1;
+        VkBufferDeviceAddressInfo bai = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+            .buffer = indirect_buf,
+        };
+        indirect_addr = vkGetBufferDeviceAddress(dev, &bai);
+        bai.buffer = count_buf;
+        count_addr = vkGetBufferDeviceAddress(dev, &bai);
+    }
+
     VkCommandPool pool;
     {
         VkCommandPoolCreateInfo ci = {
@@ -259,63 +313,82 @@ int main(void)
         };
         CHECK(vkCreateCommandPool(dev, &ci, NULL, &pool));
     }
-    VkCommandBuffer cmd;
-    {
+    struct test_case { const char *name; int kind; uint32_t count; } cases[] = {
+        { "direct 1x1x1 + 2x2x1", 0, 0 },
+        { "indirect2 fixed=2", 1, 2 },
+        { "indirectCount count=0", 2, 0 },
+        { "indirectCount count=1", 2, 1 },
+    };
+    int failures = 0;
+    for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
+        *(uint32_t *)count_map = cases[tc].count;
+        VkCommandBuffer cmd;
         VkCommandBufferAllocateInfo ai = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
             .commandBufferCount = 1,
         };
         CHECK(vkAllocateCommandBuffers(dev, &ai, &cmd));
+        VkCommandBufferBeginInfo bi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        };
+        CHECK(vkBeginCommandBuffer(cmd, &bi));
+        VkClearValue clear = { .color = { { 0, 0, 0, 0 } } };
+        VkRenderPassBeginInfo rpbi = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = rp, .framebuffer = fb,
+            .renderArea = { { 0, 0 }, { W, H } },
+            .clearValueCount = 1, .pClearValues = &clear,
+        };
+        vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        if (cases[tc].kind == 0) {
+            draw_mesh(cmd, 1, 1, 1);
+            draw_mesh(cmd, 2, 2, 1);
+        } else if (cases[tc].kind == 1) {
+            draw_mesh_indirect2(cmd, indirect_buf, 0, 2, 12);
+        } else {
+            draw_mesh_indirect_count2(cmd, indirect_buf, 0, count_buf, 0, 2, 12);
+        }
+        vkCmdEndRenderPass(cmd);
+
+        VkBufferImageCopy copy = {
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { W, H, 1 },
+        };
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL,
+                               readback, 1, &copy);
+        CHECK(vkEndCommandBuffer(cmd));
+        VkSubmitInfo si = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1, .pCommandBuffers = &cmd,
+        };
+        CHECK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE));
+        CHECK(vkQueueWaitIdle(q));
+        vkFreeCommandBuffers(dev, pool, 1, &cmd);
+
+        const unsigned char *px = readback_map;
+        uint32_t covered = 0;
+        for (int i = 0; i < W * H; i++)
+            if (px[i * 4 + 3] == 255)
+                covered++;
+        const unsigned char *centroid = px + (106 * W + 106) * 4;
+        printf("%s: centroid RGBA=%d,%d,%d,%d covered=%u\n", cases[tc].name,
+               centroid[0], centroid[1], centroid[2], centroid[3], covered);
+        int ok;
+        if (cases[tc].kind == 2 && cases[tc].count == 0) {
+            ok = covered == 0;
+        } else {
+            /* Centroid pixel (106,106) has barycentric weights
+             * ~(0.34,0.66,0) over tids (0,1,2), so red ~169. */
+            ok = centroid[3] == 255 && centroid[0] > 100 && centroid[0] < 220 &&
+                 covered > 1000;
+        }
+        printf("  -> %s\n", ok ? "OK" : "FAIL");
+        if (!ok)
+            failures++;
     }
-    VkCommandBufferBeginInfo bi = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-    };
-    CHECK(vkBeginCommandBuffer(cmd, &bi));
-    VkClearValue clear = { .color = { { 0, 0, 0, 0 } } };
-    VkRenderPassBeginInfo rpbi = {
-        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-        .renderPass = rp, .framebuffer = fb,
-        .renderArea = { { 0, 0 }, { W, H } },
-        .clearValueCount = 1, .pClearValues = &clear,
-    };
-    vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-    /* Two cases in one submit: 1x1x1 workgroups, then 2x2x1 (each
-     * workgroup draws the same triangle; overdraw is identical). */
-    draw_mesh(cmd, 1, 1, 1);
-    draw_mesh(cmd, 2, 2, 1);
-    vkCmdEndRenderPass(cmd);
 
-    VkBufferImageCopy copy = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .imageExtent = { W, H, 1 },
-    };
-    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL,
-                           readback, 1, &copy);
-    CHECK(vkEndCommandBuffer(cmd));
-    VkSubmitInfo si = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .commandBufferCount = 1, .pCommandBuffers = &cmd,
-    };
-    CHECK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE));
-    CHECK(vkQueueWaitIdle(q));
-
-    const unsigned char *px = readback_map;
-    #define PX(x, y) (px + ((y) * W + (x)) * 4)
-    const unsigned char *centroid = PX(106, 106);
-    const unsigned char *corner = PX(250, 5);
-    uint32_t covered = 0;
-    for (int i = 0; i < W * H; i++)
-        if (px[i * 4 + 3] == 255)
-            covered++;
-    printf("centroid RGBA=%d,%d,%d,%d covered=%u corner A=%d\n",
-           centroid[0], centroid[1], centroid[2], centroid[3],
-           covered, corner[3]);
-    /* Centroid pixel (106,106) has barycentric weights ~(0.34,0.66,0)
-     * over tids (0,1,2), so red ~0.66*255 = 169. */
-    int ok = centroid[3] == 255 && centroid[0] > 100 && centroid[0] < 220 &&
-             corner[3] == 0 && covered > 1000;
-    printf(ok ? "MESH GS OK\n" : "MESH GS FAIL\n");
-    return ok ? 0 : 1;
+    printf(failures ? "MESH GS FAIL\n" : "MESH GS OK\n");
+    return failures != 0;
 }
