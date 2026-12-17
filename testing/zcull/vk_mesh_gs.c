@@ -19,6 +19,8 @@
 #include "vk_taskdesc_task-spv.h"
 #include "vk_meshpartial-spv.h"
 #include "vk_taskpartial-spv.h"
+#include "vk_taskmulti-spv.h"
+#include "vk_meshmulti-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -366,6 +368,58 @@ int main(void)
         }
     }
 
+    /* Multi-launch pipeline: each of the two task workgroups
+     * stores a distinct payload (77/99) and emits two mesh
+     * workgroups; the mesh shader shifts its triangle by +0.5
+     * in x for payload 99.  The covered-pixel count (union of
+     * both triangles) proves per-launch payload slots: if both
+     * launches read the same slot the triangles coincide. */
+    VkPipeline pipe5;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_taskmulti_spv, vk_taskmulti_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshmulti_spv, vk_meshmulti_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        VkViewport vp = { 0, 0, W, H, 0, 1 };
+        VkRect2D sc = { { 0, 0 }, { W, H } };
+        VkPipelineViewportStateCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc,
+        };
+        VkPipelineRasterizationStateCreateInfo rci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f,
+        };
+        VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+        VkPipelineColorBlendStateCreateInfo bci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &cba,
+        };
+        VkGraphicsPipelineCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = 3, .pStages = stages,
+            .pViewportState = &vci,
+            .pRasterizationState = &rci,
+            .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo) {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+            .pColorBlendState = &bci, .layout = playout, .renderPass = rp,
+        };
+        VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe5);
+        if (r != VK_SUCCESS) {
+            printf("multi-launch task+mesh pipeline create failed: %d\n", r);
+            return 1;
+        }
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -549,6 +603,7 @@ int main(void)
         { "task 2x1x1", 3, 2 },
         { "task ssbo 1x1x1", 4, 1 },
         { "task partial 1x1x1", 5, 1 },
+        { "task multi 2x1x1", 6, 2 },
     };
     int failures = 0;
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
@@ -572,10 +627,11 @@ int main(void)
             .clearValueCount = 1, .pClearValues = &clear,
         };
         vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-        if (cases[tc].kind >= 4)
+        if (cases[tc].kind == 4)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 6 ? pipe5 :
                           cases[tc].kind >= 5 ? pipe4 :
                           cases[tc].kind >= 4 ? pipe3 :
                           cases[tc].kind >= 3 ? pipe2 : pipe);
@@ -617,6 +673,11 @@ int main(void)
         int ok;
         if (cases[tc].kind == 2 && cases[tc].count == 0) {
             ok = covered == 0;
+        } else if (cases[tc].kind >= 6) {
+            /* Both launches' triangles (one shifted +0.5 in x)
+             * must be present: a single triangle covers ~2080
+             * pixels, the union of both covers ~4160. */
+            ok = centroid[3] == 255 && covered > 3000;
         } else {
             /* Centroid pixel (106,106) has barycentric weights
              * ~(0.34,0.66,0) over tids (0,1,2), so red ~169. */

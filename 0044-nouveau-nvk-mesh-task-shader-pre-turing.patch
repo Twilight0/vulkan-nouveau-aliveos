@@ -10,10 +10,8 @@
 # buffer; launch_mesh_workgroups becomes a lane-0 dims store
 # plus an atomic launched-total into the scratch header.  The
 # mesh stage's payload accesses are redirected to the slot of
-# the launching workgroup (uniform-launch assumption: all mesh
-# workgroups read the slot of the single launching task
-# workgroup; mesh outputs move to a staging region after the
-# payload slots).  The generic graphics bind appends the
+# the launching workgroup; mesh outputs move to a staging
+# region after the payload slots.  The generic graphics bind appends the
 # COMPUTE stage only for emulated pipelines, and NVK stashes it
 # (instead of binding it as cs.shader) for dispatch.
 #
@@ -22,10 +20,14 @@
 # nvk_cmd_dispatch_with_root with a root table mirrored from the
 # graphics descriptor state (compute state untouched), the
 # scratch header is zeroed with the draw-param instanceCount
-# preset, and after a WAIT_FOR_IDLE/SET_REFERENCE sync the GS
-# point draw fetches dims (slot 0) and {total,1,0,0} params from
-# scratch via push-indirect.  Mesh-only pipelines keep the
-# phase-1/2 inline recording.
+# preset, and after a barrier + WAIT_FOR_IDLE/SET_REFERENCE
+# sync one GS point draw per launch (up to 127 launches; dims
+# at scratch+16 and param structs at scratch+2048 are fetched
+# per launch via push-indirect, the MME sets draw.draw_index
+# to the launch ordinal which selects the payload slot, and
+# the constant cache is flushed between draws so the GS sees
+# the current index) or, for larger grids, a single slot-0
+# draw.  Mesh-only pipelines keep the phase-1/2 recording.
 #
 # taskShader is advertised on MAXWELL_A+ (Turing keeps its
 # hardware path).  Unsupported shapes (subgroup ops in task or
@@ -89,6 +91,10 @@
 +#define EMU_SCRATCH_PAYLOAD_OFF 4096u
 +#define EMU_SCRATCH_PAYLOAD_CAP_B (48u * 1024u)
 +#define EMU_SCRATCH_STAGING_OFF (EMU_SCRATCH_PAYLOAD_OFF + EMU_SCRATCH_PAYLOAD_CAP_B)
++/* Per-launch param structs live at +2048 (16 B each); dims slots
++ * at +16 (16 B each) therefore fit 127 launches before the two
++ * regions meet at +2048. */
++#define EMU_SCRATCH_PARAM_OFF 2048u
 +
 +static nir_def *
 +emu_scratch_addr_from_base(nir_builder *b, nir_def *addr,
@@ -138,19 +144,15 @@
 +
 +/* Scratch address of a task-payload variable for the mesh
 + * workgroup currently executed by the GS invocation
-+ * (gl_PrimitiveIDIn).  Slots are indexed by
-+ * primitive_id / launched_total (uniform-launch assumption: the
-+ * task shader launches all mesh workgroups from one workgroup,
-+ * so every mesh workgroup reads slot 0); clamped to the slot
++ * (gl_PrimitiveIDIn): slot is the owning launch ordinal
++ * (draw.draw_index for per-launch draws), clamped to the slot
 + * count that fits the payload region. */
 +static nir_def *
-+emu_payload_slot_addr(nir_builder *b, unsigned var_off,
-+                      unsigned stride, unsigned max_slots)
++emu_payload_slot_addr(nir_builder *b, nir_def *slot,
++                      unsigned var_off, unsigned stride,
++                      unsigned max_slots)
 +{
 +   nir_def *scratch = nir_load_mesh_scratch_address(b);
-+   nir_def *total = nir_load_global(b, 1, 32, scratch, .align_mul = 4);
-+   nir_def *slot = nir_udiv(b, nir_load_primitive_id(b),
-+                            nir_umax_imm(b, total, 1));
 +   if (max_slots > 0)
 +      slot = nir_umin_imm(b, slot, max_slots - 1);
 +   nir_def *addr = nir_iadd_imm(b, scratch,
@@ -300,7 +302,43 @@
     if (pair_count == 0) {
        ralloc_free(nir);
        return VK_SUCCESS;
-@@ -2894,8 +3081,17 @@
+@@ -2814,6 +3001,20 @@
+    nir_variable *prim_count_var =
+       nir_local_variable_create(impl, glsl_uint_type(), "emu_prim_count");
+ 
++   /* Task pipelines record one draw per launch (see the driver):
++    * the MME sets draw.draw_index to the launch ordinal, which
++    * selects the payload slot.  Dims come from the root table
++    * (fetched per launch by the recording), so no slot scan is
++    * needed in the GS.  (Grids over the per-launch cap fall back
++    * to a single draw where draw_index is 0 for every prim.) */
++   nir_def *launch_idx = NULL;
++   if (have_task_stage) {
++      nir_builder pb = nir_builder_create(impl);
++      pb.cursor = nir_before_instr(
++         nir_block_first_instr(nir_start_block(impl)));
++      launch_idx = nir_load_mesh_draw_slot(&pb);
++   }
++
+    /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
+     * outputs redirected to the scratch buffer, counts captured,
+     * barriers dropped (the body runs serially in the loop below). */
+@@ -2836,6 +3037,14 @@
+             case nir_intrinsic_load_local_invocation_index:
+                nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
+                break;
++            case nir_intrinsic_load_base_workgroup_id:
++               /* Mesh dispatches have no base offset in the emulated
++                * recording paths. */
++               nir_def_replace(&intr->def,
++                               nir_vec3(&b, nir_imm_int(&b, 0),
++                                        nir_imm_int(&b, 0),
++                                        nir_imm_int(&b, 0)));
++               break;
+             case nir_intrinsic_load_workgroup_id: {
+                nir_def *dims = nir_load_mesh_dispatch_dims(&b);
+                nir_def *lin = nir_load_primitive_id(&b);
+@@ -2894,8 +3103,17 @@
                 }
                 if (pair == NULL)
                    break; /* not a mesh output (shouldn't happen) */
@@ -309,8 +347,8 @@
 +               nir_def *addr;
 +               if (pair->is_payload) {
 +                  nir_def *base = emu_payload_slot_addr(
-+                     &b, pair->payload_off, task_payload_stride,
-+                     task_payload_max_slots);
++                     &b, launch_idx, pair->payload_off,
++                     task_payload_stride, task_payload_max_slots);
 +                  addr = emu_scratch_addr_from_base(
 +                     &b, base, orig, pair->mesh_var->type);
 +               } else {
@@ -320,7 +358,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -3052,6 +3248,10 @@
+@@ -3052,6 +3270,10 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -331,7 +369,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +3268,8 @@
+@@ -3068,7 +3290,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -341,7 +379,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +3396,284 @@
+@@ -3195,6 +3418,302 @@
        }
     }
  
@@ -516,16 +554,34 @@
 +                           &b, slot_addr,
 +                           nir_imul_imm(&b, nir_u2u64(&b, emu_wg_linear(&b)),
 +                                        16));
-+                        nir_store_global(&b, dims, slot_addr,
-+                                         .align_mul = 4,
-+                                         .write_mask = 0x7);
 +                        nir_def *total = nir_imul(
 +                           &b, nir_imul(&b, nir_channel(&b, dims, 0),
 +                                        nir_channel(&b, dims, 1)),
 +                           nir_channel(&b, dims, 2));
++                        /* Accumulate the draw total and store this launch's
++                         * dims {x,y,z,count} plus its draw param struct
++                         * {count,1,0,wg_linear} (per-launch draws
++                         * fetch both). */
 +                        nir_global_atomic(
 +                           &b, 32, nir_load_mesh_scratch_address(&b), total,
 +                           .atomic_op = nir_atomic_op_iadd);
++                        nir_def *slot_data = nir_vec4(
++                           &b, nir_channel(&b, dims, 0), nir_channel(&b, dims, 1),
++                           nir_channel(&b, dims, 2), total);
++                        nir_store_global(&b, slot_data, slot_addr,
++                                         .align_mul = 4, .write_mask = 0xf);
++                        nir_def *param_addr = nir_iadd_imm(&b,
++                                                           nir_load_mesh_scratch_address(&b),
++                                                           EMU_SCRATCH_PARAM_OFF);
++                        param_addr = nir_iadd(
++                           &b, param_addr,
++                           nir_imul_imm(&b, nir_u2u64(&b, emu_wg_linear(&b)), 16));
++                        nir_def *param_data = nir_vec4(
++                           &b, total, nir_imm_int(&b, 1),
++                           nir_imm_int(&b, 0),
++                           nir_u2u32(&b, emu_wg_linear(&b)));
++                        nir_store_global(&b, param_data, param_addr,
++                                         .align_mul = 4, .write_mask = 0xf);
 +                        nir_pop_if(&b, NULL);
 +                        nir_instr_remove(&intr->instr);
 +                        break;
@@ -736,10 +792,10 @@
                                          root, root_size,
                                          group_count,
                                          &qmd_addr, NULL);
-@@ -697,4 +698,17 @@
+@@ -697,6 +698,19 @@
  }
  
-+void
+ void
 +nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
 +                           struct nvk_shader *shader,
 +                           const void *root,
@@ -752,8 +808,10 @@
 +                                       groupCountX, groupCountY, groupCountZ);
 +}
 +
- void
++void
  nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
+                         struct nvk_shader *shader,
+                         const void *push_data, size_t push_size,
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
 @@ -22,6 +22,8 @@
@@ -765,16 +823,17 @@
  #include "nv_push_cl9297.h"
  #include "nv_push_cl90b5.h"
  #include "nv_push_cl90c0.h"
-@@ -5951,6 +5953,8 @@
+@@ -5951,6 +5953,9 @@
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
  
 +   uint64_t scratch_addr = 0;
 +   void *scratch_map = NULL;
++   bool per_launch_mode = false;
     if (nvk_cmd_buffer_3d_cls(cmd) < TURING_A) {
        /* Allocate the mesh emulation scratch buffer and publish its
         * address in the root table before flushing state (the flush
-@@ -5961,9 +5965,21 @@
+@@ -5961,9 +5966,30 @@
           vk_command_buffer_set_error(&cmd->vk, result);
           return;
        }
@@ -792,11 +851,20 @@
 +          * from scratch+0 by the DRAW macro below). */
 +         memset(scratch_map, 0, 4096);
 +         ((uint32_t *)scratch_map)[1] = 1;
++
++         /* Per-launch draws (one GS draw per task workgroup,
++          * dims/params fetched from that launch's slots at
++          * +16/+2048) avoid relying on GS-side slot scans when
++          * the launch count fits the param region (dims slots at
++          * +16/+2048 meet after 127 launches);
++          * larger grids fall back to the single slot-0 draw. */
++         const uint64_t launches = (uint64_t)x * y * z;
++         per_launch_mode = launches <= 127;
 +      }
     }
  
     nvk_cmd_flush_gfx_state(cmd);
-@@ -5983,6 +5999,44 @@
+@@ -5983,6 +6009,100 @@
        P_INLINE_DATA(p, vk_to_nv9097_primitive_topology(
                           VK_PRIMITIVE_TOPOLOGY_POINT_LIST));
  
@@ -819,9 +887,65 @@
 +            cmd, cmd->state.gfx.mesh_task_shader, &task_desc,
 +            task_desc.root, sizeof(task_desc.root), x, y, z);
 +
++         {
++            VkMemoryBarrier2 bar = {
++               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++               .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                               VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
++               .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
++               .dstStageMask = VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++                               VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
++               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
++                                VK_ACCESS_2_MEMORY_WRITE_BIT,
++            };
++            VkDependencyInfo dep = {
++               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++               .memoryBarrierCount = 1,
++               .pMemoryBarriers = &bar,
++            };
++            nvk_cmd_flush_wait_dep(cmd, &dep, true);
++         }
++
 +         p = nvk_cmd_buffer_push(cmd, 2);
 +         P_IMMD_WORD(p, NVA0C0, WAIT_FOR_IDLE, 0);
 +         __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
++
++         p = nvk_cmd_buffer_push(cmd, 2);
++         P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
++               .data = DATA_TRUE,
++               .flush_data = FLUSH_DATA_TRUE,
++            });
++         P_IMMD(p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
++               .lines = LINES_ALL,
++            });
++
++         if (per_launch_mode) {
++            const uint64_t launches = (uint64_t)x * y * z;
++            for (uint64_t k = 0; k < launches; k++) {
++               if (k > 0) {
++                  /* The MME updates draw.draw_index in the root
++                   * table between draws; flush the constant cache
++                   * so the GS reads the current launch's index. */
++                  p = nvk_cmd_buffer_push(cmd, 2);
++                  P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
++                        .constant = true,
++                     });
++               }
++               p = nvk_cmd_buffer_push(cmd, 1);
++               P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
++               nv_push_update_count(p, 3);
++               nvk_cmd_buffer_push_indirect(cmd,
++                                            scratch_addr + 16 + k * 16, 12);
++
++               p = nvk_cmd_buffer_push(cmd, 2);
++               P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
++               P_INLINE_DATA(p, (uint32_t)k /* draw_index */);
++               nv_push_update_count(p, 4);
++               nvk_cmd_buffer_push_indirect(cmd,
++                                            scratch_addr + 2048 + k * 16, 16);
++            }
++            return;
++         }
 +
 +         /* Dims and draw params come from scratch (written by the
 +          * task shader): slot 0 dims at +16, {total,1,0,0} at +0. */
@@ -873,4 +997,26 @@
 +      nvk_lower_nir(dev, nir, flags, info->robustness,
                      info->set_layout_count, info->set_layouts,
                      &cbuf_maps[i], &bound_tex_maps[i], &bound_su_maps[i]);
+ 
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -1158,6 +1158,7 @@
+ system_value("viewport_offset", 3)
+ system_value("mesh_dispatch_dims", 3)
+ system_value("mesh_scratch_address", 1, bit_sizes=[64])
++system_value("mesh_draw_slot", 1, bit_sizes=[32])
+ # Pack xy scale and offset into a vec4 load (used by AMD NGG primitive culling)
+ system_value("cull_triangle_viewport_xy_scale_and_offset_amd", 4)
+ system_value("cull_line_viewport_xy_scale_and_offset_amd", 4)
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -1401,6 +1401,9 @@
+    case nir_intrinsic_load_mesh_dispatch_dims:
+       return lower_sysval_to_root_table(b, intrin, draw.mesh.group_count, ctx);
+ 
++   case nir_intrinsic_load_mesh_draw_slot:
++      return lower_sysval_to_root_table(b, intrin, draw.draw_index, ctx);
++
+    case nir_intrinsic_load_mesh_scratch_address:
+       return lower_sysval_to_root_table(b, intrin, mesh_scratch_addr, ctx);
  
