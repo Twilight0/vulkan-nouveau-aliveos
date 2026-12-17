@@ -99,7 +99,9 @@ int main(void)
     vkGetDeviceQueue(dev, 0, 0, &q);
     PFN_vkCmdDrawMeshTasksEXT draw_mesh =
         (PFN_vkCmdDrawMeshTasksEXT)vkGetDeviceProcAddr(dev, "vkCmdDrawMeshTasksEXT");
-    if (!draw_mesh) { printf("SKIP: vkCmdDrawMeshTasksEXT missing\n"); return 3; }
+    PFN_vkCmdDrawMeshTasksIndirectEXT draw_mesh_indirect =
+        (PFN_vkCmdDrawMeshTasksIndirectEXT)vkGetDeviceProcAddr(dev, "vkCmdDrawMeshTasksIndirectEXT");
+    if (!draw_mesh || !draw_mesh_indirect) { printf("SKIP: mesh draw entrypoints missing\n"); return 3; }
 
     VkPipelineLayout playout;
     {
@@ -317,6 +319,33 @@ int main(void)
         }
     }
 
+    VkBuffer indirect_buf;
+    {
+        VkBufferCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 24,
+            .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        CHECK(vkCreateBuffer(dev, &ci, NULL, &indirect_buf));
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(dev, indirect_buf, &mr);
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mr.size,
+            .memoryTypeIndex = find_memtype(pd, mr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        };
+        VkDeviceMemory mem;
+        CHECK(vkAllocateMemory(dev, &mai, NULL, &mem));
+        CHECK(vkBindBufferMemory(dev, indirect_buf, mem, 0));
+        void *map;
+        CHECK(vkMapMemory(dev, mem, 0, 24, 0, &map));
+        uint32_t *cmds = map;
+        cmds[0] = 1; cmds[1] = 1; cmds[2] = 1;
+        cmds[3] = 1; cmds[4] = 1; cmds[5] = 1;
+    }
+
     VkCommandPool pool;
     {
         VkCommandPoolCreateInfo ci = {
@@ -325,12 +354,13 @@ int main(void)
         };
         CHECK(vkCreateCommandPool(dev, &ci, NULL, &pool));
     }
-    const struct { const char *name; VkPipeline pipe; } cases[] = {
-        { "mesh-only", pipe },
-        { "task+mesh", pipe2 },
+    const struct { const char *name; VkPipeline pipe; bool indirect; } cases[] = {
+        { "mesh-only", pipe, false },
+        { "task+mesh", pipe2, false },
+        { "task+mesh indirect", pipe2, true },
     };
     int failures = 0;
-    for (unsigned tc = 0; tc < 2; tc++) {
+    for (unsigned tc = 0; tc < 3; tc++) {
         VkCommandBuffer cmd;
         {
             VkCommandBufferAllocateInfo ai = {
@@ -353,7 +383,10 @@ int main(void)
         };
         vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cases[tc].pipe);
-        draw_mesh(cmd, 1, 1, 1);
+        if (cases[tc].indirect)
+            draw_mesh_indirect(cmd, indirect_buf, 0, 2, 12);
+        else
+            draw_mesh(cmd, 1, 1, 1);
         vkCmdEndRenderPass(cmd);
         VkBufferImageCopy copies[2] = {
             { .bufferOffset = 0, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },

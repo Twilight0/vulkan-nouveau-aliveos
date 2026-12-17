@@ -128,7 +128,7 @@
        } else if (f->deref_type == nir_deref_type_struct) {
           addr = nir_iadd_imm(b, addr,
                               emu_struct_field_offset_B(cur_type,
-@@ -2640,6 +2658,347 @@
+@@ -2640,6 +2658,432 @@
     return nir_vec3(b, x, y, z);
  }
  
@@ -250,7 +250,7 @@
 +          !strcmp(name, "quad_vote_all") ||
 +          !strcmp(name, "vote_any") || !strcmp(name, "vote_all") ||
 +          !strcmp(name, "reduce") || !strcmp(name, "inclusive_scan") ||
-+          !strcmp(name, "exclusive_scan");
++          !strcmp(name, "exclusive_scan") || !strcmp(name, "rotate");
 +}
 +
 +static bool
@@ -452,6 +452,91 @@
 +   return false;
 +}
 +
++static void
++emu_collect_loop_blocks(struct exec_list *list, bool in_loop,
++                        nir_block **blocks, unsigned *count, unsigned cap)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      switch (node->type) {
++      case nir_cf_node_block:
++         if (in_loop && *count < cap)
++            blocks[(*count)++] = nir_cf_node_as_block(node);
++         break;
++      case nir_cf_node_if:
++         emu_collect_loop_blocks(&nir_cf_node_as_if(node)->then_list, in_loop,
++                                 blocks, count, cap);
++         emu_collect_loop_blocks(&nir_cf_node_as_if(node)->else_list, in_loop,
++                                 blocks, count, cap);
++         break;
++      case nir_cf_node_loop:
++         emu_collect_loop_blocks(&nir_cf_node_as_loop(node)->body, true,
++                                 blocks, count, cap);
++         break;
++      default:
++         break;
++      }
++   }
++}
++
++/* Capture sites inside loops are sound only for loop-invariant
++ * sources: the captured value must be identical on every
++ * iteration (so the final pass-A store is the value pass B
++ * reads on every iteration), defined outside the loop, and not
++ * derived from any subgroup result (whose capture-pass value
++ * is an identity placeholder).  Loop trip counts are already
++ * guaranteed pass-independent by the tainted-condition check. */
++static bool
++emu_capture_loop_bad(nir_function_impl *impl, struct emu_taint *taint)
++{
++   unsigned ninstr = 0;
++   nir_foreach_block(block, impl)
++      nir_foreach_instr(instr, block)
++         ninstr++;
++
++   nir_block **loop_blocks = ralloc_array(NULL, nir_block *, ninstr + 1);
++   unsigned loop_block_count = 0;
++   emu_collect_loop_blocks(&impl->body, false, loop_blocks,
++                           &loop_block_count, ninstr + 1);
++   if (loop_block_count == 0) {
++      ralloc_free(loop_blocks);
++      return false;
++   }
++
++   nir_def **loop_defs = ralloc_array(NULL, nir_def *, ninstr + 1);
++   unsigned loop_def_count = 0;
++   for (unsigned i = 0; i < loop_block_count; i++) {
++      nir_foreach_instr(instr, loop_blocks[i]) {
++         nir_def *def = emu_instr_def(instr);
++         if (def == NULL)
++            continue;
++         bool seen = false;
++         for (unsigned j = 0; j < loop_def_count; j++)
++            seen |= loop_defs[j] == def;
++         if (!seen && loop_def_count < ninstr + 1)
++            loop_defs[loop_def_count++] = def;
++      }
++   }
++
++   bool bad = false;
++   for (unsigned i = 0; i < loop_block_count && !bad; i++) {
++      nir_foreach_instr(instr, loop_blocks[i]) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (!emu_is_capture_op(nir_intrinsic_infos[intr->intrinsic].name))
++            continue;
++         nir_def *src = intr->src[0].ssa;
++         if (emu_taint_has_def(taint, src))
++            bad = true;
++         for (unsigned j = 0; j < loop_def_count && !bad; j++)
++            bad |= loop_defs[j] == src;
++      }
++   }
++   ralloc_free(loop_blocks);
++   ralloc_free(loop_defs);
++   return bad;
++}
++
 +static nir_def *
 +emu_apply_reduction(nir_builder *b, nir_op op, nir_def *acc, nir_def *val)
 +{
@@ -476,7 +561,7 @@
  static VkResult
  vk_graphics_pipeline_emulate_mesh_with_gs(
     struct vk_device *device,
-@@ -2651,9 +3010,10 @@
+@@ -2651,9 +3095,10 @@
        return VK_SUCCESS;
  
     int mesh_idx = -1;
@@ -488,7 +573,7 @@
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
     }
-@@ -2704,24 +3064,187 @@
+@@ -2704,24 +3149,191 @@
         nir_instr_type_phi)
        return VK_SUCCESS;
  
@@ -549,6 +634,11 @@
 +                     if (cluster != 0 &&
 +                         (cluster > 32 || (cluster & (cluster - 1)) != 0))
 +                        return VK_SUCCESS;
++                  } else if (!strcmp(name, "rotate")) {
++                     unsigned cluster = nir_intrinsic_cluster_size(intr);
++                     if (cluster != 0 &&
++                         (cluster > 32 || (cluster & (cluster - 1)) != 0))
++                        return VK_SUCCESS;
 +                  } else if (strcmp(name, "ballot") &&
 +                             strcmp(name, "ballot_relaxed") &&
 +                             strcmp(name, "vote_any") &&
@@ -579,10 +669,10 @@
 +   if (capture_present) {
 +      /* The capture pass suppresses output stores and reads
 +       * subgroup results as identities, so it is only sound
-+       * when capture sites are not inside loops, no branch or
-+       * loop-exit condition depends on a subgroup result, and
-+       * no other state (shared vars, atomics) is carried
-+       * between lanes. */
++       * when no branch or loop-exit condition depends on a
++       * subgroup result, capture sites inside loops have
++       * loop-invariant sources, and no other state (shared
++       * vars, atomics) is carried between lanes. */
 +      nir_variable *sv;
 +      nir_foreach_variable_with_modes(sv, mesh_nir, nir_var_mem_shared) {
 +         (void)sv;
@@ -604,8 +694,6 @@
                 return VK_SUCCESS;
           }
        }
-+      if (emu_capture_op_in_loop(&mesh_impl->body, false))
-+         return VK_SUCCESS;
 +      {
 +         unsigned ninstr = 0;
 +         nir_foreach_block(block, mesh_impl)
@@ -618,7 +706,8 @@
 +            .vcap = ninstr + 16,
 +         };
 +         emu_taint_compute(mesh_impl, &taint);
-+         bool bad = emu_tainted_cf_condition(&mesh_impl->body, &taint);
++         bool bad = emu_tainted_cf_condition(&mesh_impl->body, &taint) ||
++                    emu_capture_loop_bad(mesh_impl, &taint);
 +         ralloc_free(taint.defs);
 +         ralloc_free(taint.vars);
 +         if (bad)
@@ -687,7 +776,7 @@
     }
  
     nir_shader *nir = nir_shader_clone(NULL, mesh_nir);
-@@ -2755,9 +3278,10 @@
+@@ -2755,9 +3367,10 @@
        pair->per_primitive = var->data.per_primitive;
        pair->is_indices =
           var->data.location == VARYING_SLOT_PRIMITIVE_INDICES;
@@ -700,7 +789,7 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2802,18 +3326,111 @@
+@@ -2802,18 +3415,111 @@
        }
        pair_count++;
     }
@@ -812,7 +901,7 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2827,6 +3444,354 @@
+@@ -2827,6 +3533,368 @@
              nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
  
              switch (intr->intrinsic) {
@@ -864,7 +953,8 @@
 +            case nir_intrinsic_quad_broadcast:
 +            case nir_intrinsic_quad_swap_horizontal:
 +            case nir_intrinsic_quad_swap_vertical:
-+            case nir_intrinsic_quad_swap_diagonal: {
++            case nir_intrinsic_quad_swap_diagonal:
++            case nir_intrinsic_rotate: {
 +               nir_def *value = intr->src[0].ssa;
 +               unsigned elem_B = value->num_components * (value->bit_size / 8);
 +               unsigned site_off =
@@ -923,9 +1013,22 @@
 +               case nir_intrinsic_quad_swap_vertical:
 +                  src_tid = nir_ixor(&b, tid, nir_imm_int(&b, 2));
 +                  break;
-+               default: /* quad_swap_diagonal */
++               case nir_intrinsic_quad_swap_diagonal:
 +                  src_tid = nir_ixor(&b, tid, nir_imm_int(&b, 3));
 +                  break;
++               default: { /* rotate */
++                  unsigned cluster = nir_intrinsic_cluster_size(intr);
++                  if (cluster == 0)
++                     cluster = 32;
++                  nir_def *cbase = nir_iand_imm(&b, tid, (int)~(cluster - 1));
++                  nir_def *clane = nir_iand_imm(&b, lane, cluster - 1);
++                  nir_def *delta = nir_iand_imm(&b, intr->src[1].ssa,
++                                                cluster - 1);
++                  nir_def *srel = nir_iand_imm(&b, nir_isub(&b, clane, delta),
++                                               cluster - 1);
++                  src_tid = nir_iadd(&b, cbase, srel);
++                  break;
++               }
 +               }
 +               src_tid = nir_umin_imm(&b, src_tid, total_threads - 1);
 +               nir_def *val = nir_load_global(
@@ -1167,7 +1270,7 @@
              case nir_intrinsic_load_local_invocation_id:
                 nir_def_replace(&intr->def,
                                 emu_local_id_vec(&b, nir_load_var(&b, tid_var),
-@@ -2836,6 +3801,14 @@
+@@ -2836,6 +3904,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -1182,7 +1285,7 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +3865,69 @@
+@@ -2892,10 +3968,69 @@
                       break;
                    }
                 }
@@ -1256,7 +1359,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2909,7 +3941,13 @@
+@@ -2909,7 +4044,13 @@
                       ralloc_free(nir);
                       return VK_SUCCESS;
                    }
@@ -1270,7 +1373,7 @@
                    nir_instr_remove(&intr->instr);
                 } else {
                    const struct glsl_type *t = orig->type;
-@@ -2921,6 +3959,42 @@
+@@ -2921,6 +4062,42 @@
                 }
                 break;
              }
@@ -1313,7 +1416,7 @@
              case nir_intrinsic_set_vertex_and_primitive_count:
                 nir_store_var(&b, vert_count_var, intr->src[0].ssa, 0x1);
                 nir_store_var(&b, prim_count_var, intr->src[1].ssa, 0x1);
-@@ -2944,9 +4018,28 @@
+@@ -2944,9 +4121,28 @@
     nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
                                          nir_after_impl(impl));
     b.cursor = junction;
@@ -1342,7 +1445,7 @@
     nir_loop *loop = nir_push_loop(&b);
     nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
                                  total_threads));
-@@ -2954,6 +4047,9 @@
+@@ -2954,6 +4150,9 @@
     nir_store_var(&b, tid_var,
                   nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
     nir_pop_loop(&b, loop);
@@ -1352,7 +1455,7 @@
  
     /* Emit phase: one GS primitive per mesh primitive. */
     {
-@@ -3052,6 +4148,11 @@
+@@ -3052,6 +4251,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -1364,7 +1467,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +4169,8 @@
+@@ -3068,7 +4272,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -1374,7 +1477,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +4297,302 @@
+@@ -3195,6 +4400,302 @@
        }
     }
  
@@ -2192,14 +2295,13 @@
        p = nvk_cmd_buffer_push(cmd, 4);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
        P_INLINE_DATA(p, x);
-@@ -6063,21 +6255,134 @@
+@@ -6063,42 +6255,188 @@
     P_INLINE_DATA(p, vk_to_nv9097_primitive_topology(
                        VK_PRIMITIVE_TOPOLOGY_POINT_LIST));
  
+-   for (uint32_t base = 0; base < max_draws; base += chunk_max) {
+-      const uint32_t chunk = MIN2(chunk_max, max_draws - base);
 +   const bool has_task = cmd->state.gfx.mesh_task_shader != NULL;
-+
-    for (uint32_t base = 0; base < max_draws; base += chunk_max) {
-       const uint32_t chunk = MIN2(chunk_max, max_draws - base);
  
 -      result = nvk_cmd_write_mesh_indirect_params(cmd, src_addr, stride,
 -                                                  count_addr, max_draws,
@@ -2208,106 +2310,177 @@
 -      if (result != VK_SUCCESS) {
 -         vk_command_buffer_set_error(&cmd->vk, result);
 -         return;
-+      /* The prepass only writes the count flags the task path
-+       * still needs; its param structs are unused there (draw
-+       * params come from the task scratch header). */
-+      if (!has_task || has_count) {
-+         result = nvk_cmd_write_mesh_indirect_params(cmd, src_addr, stride,
-+                                                     count_addr, max_draws,
-+                                                     base, chunk,
-+                                                     params_addr, flags_addr);
-+         if (result != VK_SUCCESS) {
-+            vk_command_buffer_set_error(&cmd->vk, result);
-+            return;
-+         }
-       }
+-      }
++   /* Multiview with a task shader: dispatch the task once per
++    * view (like the direct path) with the MME view loop
++    * suppressed; mesh-only indirect draws keep the MME loop.
++    * The prepass flags are written on the first view only. */
++   const uint32_t view_mask = has_task ? cmd->state.gfx.render.view_mask : 0;
++   if (view_mask != 0) {
++      p = nvk_cmd_buffer_push(cmd, 2);
++      P_MTHD(p, NV9097, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_VIEW_MASK));
++      P_INLINE_DATA(p, 0);
++   }
++   for (uint32_t view = 0; view < (view_mask ? 32u : 1u); view++) {
++      if (view_mask && !(view_mask & (1u << view)))
++         continue;
++      const bool first_view =
++         view_mask == 0 || view == (uint32_t)__builtin_ctz(view_mask);
  
-       for (uint32_t i = 0; i < chunk; i++) {
-          const uint32_t draw_idx = base + i;
+-      for (uint32_t i = 0; i < chunk; i++) {
+-         const uint32_t draw_idx = base + i;
  
-+         if (has_task) {
-+            /* Dispatch the emulated task shader for this draw
-+             * with grid dims from its indirect command, into a
-+             * fresh scratch allocation, then emit the GS draw
-+             * from the task scratch header (slot-0 dims and the
-+             * atomic total, the uniform-launch fallback: the
-+             * per-launch count is GPU-side only here).  The
-+             * count flag gates both the Fermi-path compute
-+             * launch and the GS draw. */
-+            struct nvk_cmd_mem *task_scratch_mem;
-+            result = nvk_cmd_buffer_alloc_mem(cmd, false, &task_scratch_mem);
+-         if (has_count) {
+-            const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
+-            p = nvk_cmd_buffer_push(cmd, 4);
+-            P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
+-            P_NV9097_SET_GLOBAL_RENDER_ENABLE_A(p, flag_addr >> 32);
+-            P_NV9097_SET_GLOBAL_RENDER_ENABLE_B(p, flag_addr & 0xfffffff0);
+-            P_NV9097_SET_GLOBAL_RENDER_ENABLE_C(p, MODE_RENDER_IF_NOT_EQUAL);
++      for (uint32_t base = 0; base < max_draws; base += chunk_max) {
++         const uint32_t chunk = MIN2(chunk_max, max_draws - base);
++
++         /* The prepass only writes the count flags the task path
++          * still needs; its param structs are unused there (draw
++          * params come from the task scratch header). */
++         if ((!has_task || has_count) && first_view) {
++            result = nvk_cmd_write_mesh_indirect_params(cmd, src_addr, stride,
++                                                        count_addr, max_draws,
++                                                        base, chunk,
++                                                        params_addr, flags_addr);
 +            if (result != VK_SUCCESS) {
 +               vk_command_buffer_set_error(&cmd->vk, result);
 +               return;
 +            }
-+            const uint64_t task_scratch_addr =
-+               task_scratch_mem->mem->va->addr;
-+            memset(task_scratch_mem->mem->map, 0, 4096);
-+            ((uint32_t *)task_scratch_mem->mem->map)[1] = 1;
-+            nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
-+                                          mesh_scratch_addr,
-+                                          task_scratch_addr);
+          }
+ 
+-         p = nvk_cmd_buffer_push(cmd, 1);
+-         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
+-         nv_push_update_count(p, 3);
+-         nvk_cmd_buffer_push_indirect(cmd, src_addr + (uint64_t)draw_idx * stride,
+-                                      12);
++         for (uint32_t i = 0; i < chunk; i++) {
++            const uint32_t draw_idx = base + i;
+ 
+-         p = nvk_cmd_buffer_push(cmd, 2);
+-         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
+-         P_INLINE_DATA(p, draw_idx);
+-         nv_push_update_count(p, 4);
+-         nvk_cmd_buffer_push_indirect(cmd, params_addr + (uint64_t)i * 16, 16);
++            if (has_task) {
++               /* Dispatch the emulated task shader for this draw
++                * with grid dims from its indirect command, into a
++                * fresh scratch allocation, then emit the GS draw
++                * from the task scratch header (slot-0 dims and the
++                * atomic total, the uniform-launch fallback: the
++                * per-launch count is GPU-side only here).  The
++                * count flag gates both the Fermi-path compute
++                * launch and the GS draw. */
++               struct nvk_cmd_mem *task_scratch_mem;
++               result = nvk_cmd_buffer_alloc_mem(cmd, false, &task_scratch_mem);
++               if (result != VK_SUCCESS) {
++                  vk_command_buffer_set_error(&cmd->vk, result);
++                  return;
++               }
++               const uint64_t task_scratch_addr =
++                  task_scratch_mem->mem->va->addr;
++               memset(task_scratch_mem->mem->map, 0, 4096);
++               ((uint32_t *)task_scratch_mem->mem->map)[1] = 1;
++               nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
++                                             mesh_scratch_addr,
++                                             task_scratch_addr);
++               nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
++                                             draw.view_index, view);
 +
-+            if (has_count) {
-+               const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
-+               p = nvk_cmd_buffer_push(cmd, 4);
-+               P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
-+               P_NV9097_SET_GLOBAL_RENDER_ENABLE_A(p, flag_addr >> 32);
-+               P_NV9097_SET_GLOBAL_RENDER_ENABLE_B(p, flag_addr & 0xfffffff0);
-+               P_NV9097_SET_GLOBAL_RENDER_ENABLE_C(p, MODE_RENDER_IF_NOT_EQUAL);
++               if (has_count) {
++                  const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
++                  p = nvk_cmd_buffer_push(cmd, 4);
++                  P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
++                  P_NV9097_SET_GLOBAL_RENDER_ENABLE_A(p, flag_addr >> 32);
++                  P_NV9097_SET_GLOBAL_RENDER_ENABLE_B(p, flag_addr & 0xfffffff0);
++                  P_NV9097_SET_GLOBAL_RENDER_ENABLE_C(p, MODE_RENDER_IF_NOT_EQUAL);
++               }
++
++               struct nvk_descriptor_state task_desc =
++                  cmd->state.gfx.descriptors;
++               const uint32_t base_wg[3] = { 0, 0, 0 };
++               const uint32_t group_count[3] = { 0, 0, 0 }; /* patched from GPU */
++               nvk_descriptor_state_set_root_array(cmd, &task_desc,
++                                                   cs.base_group, 0, 3, base_wg);
++               nvk_descriptor_state_set_root_array(cmd, &task_desc,
++                                                   cs.group_count, 0, 3, group_count);
++               result = nvk_cmd_dispatch_indirect_with_root_and_desc(
++                  cmd, cmd->state.gfx.mesh_task_shader, &task_desc,
++                  task_desc.root, sizeof(task_desc.root),
++                  src_addr + (uint64_t)draw_idx * stride);
++               if (result != VK_SUCCESS) {
++                  vk_command_buffer_set_error(&cmd->vk, result);
++                  return;
++               }
++
++               {
++                  VkMemoryBarrier2 bar = {
++                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++                     .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                                     VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
++                     .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
++                     .dstStageMask = VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++                                     VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
++                     .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
++                                      VK_ACCESS_2_MEMORY_WRITE_BIT,
++                  };
++                  VkDependencyInfo dep = {
++                     .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++                     .memoryBarrierCount = 1,
++                     .pMemoryBarriers = &bar,
++                  };
++                  nvk_cmd_flush_wait_dep(cmd, &dep, true);
++               }
++
++               p = nvk_cmd_buffer_push(cmd, 2);
++               P_IMMD_WORD(p, NVA0C0, WAIT_FOR_IDLE, 0);
++               __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
++
++               p = nvk_cmd_buffer_push(cmd, 2);
++               P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
++                     .data = DATA_TRUE,
++                     .flush_data = FLUSH_DATA_TRUE,
++                     .constant = true,
++                  });
++               P_IMMD(p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
++                     .lines = LINES_ALL,
++                  });
++
++               nvk_cmd_flush_gfx_state(cmd);
++
++               if (view_mask != 0) {
++                  p = nvk_cmd_buffer_push(cmd, 2);
++                  P_IMMD(p, NV9097, SET_RT_LAYER, {
++                        .v = view,
++                     });
++               }
++
++               if (has_count) {
++                  const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
++                  p = nvk_cmd_buffer_push(cmd, 4);
++                  P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
++                  P_NV9097_SET_GLOBAL_RENDER_ENABLE_A(p, flag_addr >> 32);
++                  P_NV9097_SET_GLOBAL_RENDER_ENABLE_B(p, flag_addr & 0xfffffff0);
++                  P_NV9097_SET_GLOBAL_RENDER_ENABLE_C(p, MODE_RENDER_IF_NOT_EQUAL);
++               }
++
++               p = nvk_cmd_buffer_push(cmd, 1);
++               P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
++               nv_push_update_count(p, 3);
++               nvk_cmd_buffer_push_indirect(cmd, task_scratch_addr + 16, 12);
++
++               p = nvk_cmd_buffer_push(cmd, 2);
++               P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
++               P_INLINE_DATA(p, 0 /* draw_index */);
++               nv_push_update_count(p, 4);
++               nvk_cmd_buffer_push_indirect(cmd, task_scratch_addr, 16);
++               continue;
 +            }
-+
-+            struct nvk_descriptor_state task_desc =
-+               cmd->state.gfx.descriptors;
-+            const uint32_t base_wg[3] = { 0, 0, 0 };
-+            const uint32_t group_count[3] = { 0, 0, 0 }; /* patched from GPU */
-+            nvk_descriptor_state_set_root_array(cmd, &task_desc,
-+                                                cs.base_group, 0, 3, base_wg);
-+            nvk_descriptor_state_set_root_array(cmd, &task_desc,
-+                                                cs.group_count, 0, 3, group_count);
-+            result = nvk_cmd_dispatch_indirect_with_root_and_desc(
-+               cmd, cmd->state.gfx.mesh_task_shader, &task_desc,
-+               task_desc.root, sizeof(task_desc.root),
-+               src_addr + (uint64_t)draw_idx * stride);
-+            if (result != VK_SUCCESS) {
-+               vk_command_buffer_set_error(&cmd->vk, result);
-+               return;
-+            }
-+
-+            {
-+               VkMemoryBarrier2 bar = {
-+                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-+                  .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-+                                  VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
-+                  .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-+                  .dstStageMask = VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
-+                                  VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
-+                  .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
-+                                   VK_ACCESS_2_MEMORY_WRITE_BIT,
-+               };
-+               VkDependencyInfo dep = {
-+                  .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-+                  .memoryBarrierCount = 1,
-+                  .pMemoryBarriers = &bar,
-+               };
-+               nvk_cmd_flush_wait_dep(cmd, &dep, true);
-+            }
-+
-+            p = nvk_cmd_buffer_push(cmd, 2);
-+            P_IMMD_WORD(p, NVA0C0, WAIT_FOR_IDLE, 0);
-+            __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
-+
-+            p = nvk_cmd_buffer_push(cmd, 2);
-+            P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
-+                  .data = DATA_TRUE,
-+                  .flush_data = FLUSH_DATA_TRUE,
-+                  .constant = true,
-+               });
-+            P_IMMD(p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
-+                  .lines = LINES_ALL,
-+               });
-+
-+            nvk_cmd_flush_gfx_state(cmd);
 +
 +            if (has_count) {
 +               const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
@@ -2321,27 +2494,25 @@
 +            p = nvk_cmd_buffer_push(cmd, 1);
 +            P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
 +            nv_push_update_count(p, 3);
-+            nvk_cmd_buffer_push_indirect(cmd, task_scratch_addr + 16, 12);
++            nvk_cmd_buffer_push_indirect(cmd, src_addr + (uint64_t)draw_idx * stride,
++                                         12);
 +
 +            p = nvk_cmd_buffer_push(cmd, 2);
 +            P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
-+            P_INLINE_DATA(p, 0 /* draw_index */);
++            P_INLINE_DATA(p, draw_idx);
 +            nv_push_update_count(p, 4);
-+            nvk_cmd_buffer_push_indirect(cmd, task_scratch_addr, 16);
-+            continue;
++            nvk_cmd_buffer_push_indirect(cmd, params_addr + (uint64_t)i * 16, 16);
 +         }
-+
-          if (has_count) {
-             const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
-             p = nvk_cmd_buffer_push(cmd, 4);
-@@ -6101,6 +6406,7 @@
        }
++
++   }
++   if (view_mask != 0) {
++      p = nvk_cmd_buffer_push(cmd, 2);
++      P_MTHD(p, NV9097, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_VIEW_MASK));
++      P_INLINE_DATA(p, view_mask);
     }
  
-+
     if (has_count) {
-       p = nvk_cmd_buffer_push(cmd, 4);
-       P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -728,9 +728,9 @@
