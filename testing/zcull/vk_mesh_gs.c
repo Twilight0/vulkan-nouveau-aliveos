@@ -1,0 +1,321 @@
+/* Test mesh shaders on NVK Maxwell A via the GS emulation path
+ * (0038-style stage transformation in vk_pipeline.c): a mesh-only
+ * pipeline (no task shader) draws one triangle whose vertices are
+ * written by mesh threads 0,1,2 (positions (-0.5,0.5),(0,0),(0.5,0))
+ * with per-vertex color = thread id in red.  The mesh SPIR-V is
+ * hand-written (testing/zcull/mesh.spvasm) because the system
+ * glslang segfaults on mesh shaders.  Skips when
+ * VK_EXT_mesh_shader is not advertised.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <vulkan/vulkan.h>
+#include "vk-mesh-mesh-spv.h"
+#include "vk-mesh-fs-spv.h"
+
+#define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
+
+enum { W = 256, H = 256 };
+
+static VkShaderModule make_mod(VkDevice d, const unsigned char *data, size_t len)
+{
+    VkShaderModuleCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = len, .pCode = (const uint32_t *)data,
+    };
+    VkShaderModule m;
+    CHECK(vkCreateShaderModule(d, &ci, NULL, &m));
+    return m;
+}
+
+static uint32_t find_memtype(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags want)
+{
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+        if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want)
+            return i;
+    fprintf(stderr, "no memtype\n");
+    exit(1);
+}
+
+int main(void)
+{
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .apiVersion = VK_API_VERSION_1_3,
+    };
+    VkInstanceCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+    };
+    VkInstance inst;
+    CHECK(vkCreateInstance(&ici, NULL, &inst));
+
+    uint32_t ndev = 0;
+    CHECK(vkEnumeratePhysicalDevices(inst, &ndev, NULL));
+    VkPhysicalDevice *devs = malloc(ndev * sizeof(*devs));
+    CHECK(vkEnumeratePhysicalDevices(inst, &ndev, devs));
+    VkPhysicalDevice pd = NULL;
+    for (uint32_t i = 0; i < ndev; i++) {
+        VkPhysicalDeviceProperties pr;
+        vkGetPhysicalDeviceProperties(devs[i], &pr);
+        if (strstr(pr.deviceName, "940M")) pd = devs[i];
+    }
+    if (!pd) { printf("940M not found\n"); return 2; }
+
+    uint32_t next = 0;
+    CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &next, NULL));
+    VkExtensionProperties *exts = calloc(next, sizeof(*exts));
+    CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &next, exts));
+    bool have_mesh = false;
+    for (uint32_t i = 0; i < next; i++)
+        if (!strcmp(exts[i].extensionName, "VK_EXT_mesh_shader"))
+            have_mesh = true;
+    free(exts);
+    if (!have_mesh) {
+        printf("SKIP: VK_EXT_mesh_shader not advertised\n");
+        return 3;
+    }
+
+    float prio = 0;
+    VkDeviceQueueCreateInfo qi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio,
+    };
+    const char *dexts[] = { "VK_EXT_mesh_shader" };
+    VkPhysicalDeviceMeshShaderFeaturesEXT mf = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT,
+        .meshShader = VK_TRUE, .taskShader = VK_FALSE,
+    };
+    VkDeviceCreateInfo dci = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &mf,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
+        .enabledExtensionCount = 1, .ppEnabledExtensionNames = dexts,
+    };
+    VkDevice dev;
+    CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
+    VkQueue q;
+    vkGetDeviceQueue(dev, 0, 0, &q);
+    PFN_vkCmdDrawMeshTasksEXT draw_mesh =
+        (PFN_vkCmdDrawMeshTasksEXT)vkGetDeviceProcAddr(dev, "vkCmdDrawMeshTasksEXT");
+    if (!draw_mesh) { printf("SKIP: vkCmdDrawMeshTasksEXT missing\n"); return 3; }
+
+    VkPipelineLayout playout;
+    {
+        VkPipelineLayoutCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        };
+        CHECK(vkCreatePipelineLayout(dev, &ci, NULL, &playout));
+    }
+
+    VkRenderPass rp;
+    {
+        VkAttachmentDescription att = {
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
+        };
+        VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription sub = {
+            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+            .colorAttachmentCount = 1, .pColorAttachments = &cref,
+        };
+        VkRenderPassCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &att,
+            .subpassCount = 1, .pSubpasses = &sub,
+        };
+        CHECK(vkCreateRenderPass(dev, &ci, NULL, &rp));
+    }
+
+    VkImage image;
+    {
+        VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = { W, H, 1 }, .mipLevels = 1, .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        CHECK(vkCreateImage(dev, &ci, NULL, &image));
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(dev, image, &mr);
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mr.size,
+            .memoryTypeIndex = find_memtype(pd, mr.memoryTypeBits,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        };
+        VkDeviceMemory mem;
+        CHECK(vkAllocateMemory(dev, &mai, NULL, &mem));
+        CHECK(vkBindImageMemory(dev, image, mem, 0));
+    }
+    VkImageView view;
+    {
+        VkImageViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
+        CHECK(vkCreateImageView(dev, &ci, NULL, &view));
+    }
+    VkFramebuffer fb;
+    {
+        VkFramebufferCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+            .renderPass = rp, .attachmentCount = 1, .pAttachments = &view,
+            .width = W, .height = H, .layers = 1,
+        };
+        CHECK(vkCreateFramebuffer(dev, &ci, NULL, &fb));
+    }
+
+    VkBuffer readback;
+    void *readback_map;
+    {
+        VkBufferCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = W * H * 4,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        CHECK(vkCreateBuffer(dev, &ci, NULL, &readback));
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(dev, readback, &mr);
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mr.size,
+            .memoryTypeIndex = find_memtype(pd, mr.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        };
+        VkDeviceMemory mem;
+        CHECK(vkAllocateMemory(dev, &mai, NULL, &mem));
+        CHECK(vkBindBufferMemory(dev, readback, mem, 0));
+        CHECK(vkMapMemory(dev, mem, 0, mr.size, 0, &readback_map));
+    }
+
+    VkPipeline pipe;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_mesh_mesh_spv, vk_mesh_mesh_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        VkViewport vp = { 0, 0, W, H, 0, 1 };
+        VkRect2D sc = { { 0, 0 }, { W, H } };
+        VkPipelineViewportStateCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1, .pViewports = &vp,
+            .scissorCount = 1, .pScissors = &sc,
+        };
+        VkPipelineRasterizationStateCreateInfo rci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL,
+            .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            .lineWidth = 1.0f,
+        };
+        VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+        VkPipelineColorBlendStateCreateInfo bci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &cba,
+        };
+        VkGraphicsPipelineCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = 2, .pStages = stages,
+            .pViewportState = &vci,
+            .pRasterizationState = &rci,
+            .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo) {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+            .pColorBlendState = &bci,
+            .layout = playout, .renderPass = rp,
+        };
+        VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe);
+        if (r != VK_SUCCESS) {
+            printf("mesh pipeline create failed: %d\n", r);
+            return 1;
+        }
+    }
+
+    VkCommandPool pool;
+    {
+        VkCommandPoolCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .queueFamilyIndex = 0,
+        };
+        CHECK(vkCreateCommandPool(dev, &ci, NULL, &pool));
+    }
+    VkCommandBuffer cmd;
+    {
+        VkCommandBufferAllocateInfo ai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        CHECK(vkAllocateCommandBuffers(dev, &ai, &cmd));
+    }
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+    };
+    CHECK(vkBeginCommandBuffer(cmd, &bi));
+    VkClearValue clear = { .color = { { 0, 0, 0, 0 } } };
+    VkRenderPassBeginInfo rpbi = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = rp, .framebuffer = fb,
+        .renderArea = { { 0, 0 }, { W, H } },
+        .clearValueCount = 1, .pClearValues = &clear,
+    };
+    vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    /* Two cases in one submit: 1x1x1 workgroups, then 2x2x1 (each
+     * workgroup draws the same triangle; overdraw is identical). */
+    draw_mesh(cmd, 1, 1, 1);
+    draw_mesh(cmd, 2, 2, 1);
+    vkCmdEndRenderPass(cmd);
+
+    VkBufferImageCopy copy = {
+        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .imageExtent = { W, H, 1 },
+    };
+    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL,
+                           readback, 1, &copy);
+    CHECK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1, .pCommandBuffers = &cmd,
+    };
+    CHECK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE));
+    CHECK(vkQueueWaitIdle(q));
+
+    const unsigned char *px = readback_map;
+    #define PX(x, y) (px + ((y) * W + (x)) * 4)
+    const unsigned char *centroid = PX(106, 106);
+    const unsigned char *corner = PX(250, 5);
+    uint32_t covered = 0;
+    for (int i = 0; i < W * H; i++)
+        if (px[i * 4 + 3] == 255)
+            covered++;
+    printf("centroid RGBA=%d,%d,%d,%d covered=%u corner A=%d\n",
+           centroid[0], centroid[1], centroid[2], centroid[3],
+           covered, corner[3]);
+    /* Centroid pixel (106,106) has barycentric weights ~(0.34,0.66,0)
+     * over tids (0,1,2), so red ~0.66*255 = 169. */
+    int ok = centroid[3] == 255 && centroid[0] > 100 && centroid[0] < 220 &&
+             corner[3] == 0 && covered > 1000;
+    printf(ok ? "MESH GS OK\n" : "MESH GS FAIL\n");
+    return ok ? 0 : 1;
+}

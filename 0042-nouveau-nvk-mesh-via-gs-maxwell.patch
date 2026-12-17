@@ -1,0 +1,991 @@
+# NVK: implement mesh shaders on pre-Turing hardware via GS
+# emulation.
+#
+# Maxwell has no mesh hardware path (the NVK mesh path is ISBE/SPH
+# on Turing+), so VK_EXT_mesh_shader was gated to TURING_A - and
+# creating a mesh pipeline on Maxwell segfaulted in
+# vk_create_graphics_pipeline (the vs-layer GS emulation call site
+# dereferenced a NULL input-assembly state, which mesh pipelines
+# do not have; fixed here by falling back to point-list topology).
+#
+# On MAXWELL_A..MAXWELL_B, rewrite the mesh stage to a geometry
+# shader at pipeline creation (same hook as the vs-layer GS
+# emulation): one GS invocation per mesh workgroup (points draw)
+# executes the mesh body serially over thread IDs, mesh outputs
+# are redirected to a scratch buffer in VRAM (shared variables are
+# illegal in GS), and a final emit loop outputs the primitives
+# through the GS.  Dispatch dimensions reach the GS through the
+# existing draw.mesh.group_count root-table fields (written by a
+# new NVK_MME_SET_MESH_DIMS macro at draw time), and the scratch
+# address through a new mesh_scratch_addr root-table field +
+# load_mesh_scratch_address system value.  A dummy VS is injected
+# when the pipeline has none: VS-less GS DATA_ERRORs at the vertex
+# array trigger on this hardware.  GS rasterization flips Y on
+# this generation (verified with a plain GS pipeline), so emitted
+# positions have Y negated to compensate.
+#
+# Scope: mesh-only pipelines (taskShader stays Turing-only), no
+# subgroup operations or user shared variables in the mesh body
+# (such pipelines are left untransformed and fail cleanly in the
+# driver compiler).  Indirect mesh draws are not emulated.
+# Advertise meshShader from MAXWELL_A.  No new driver logging.
+#
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -1156,6 +1156,8 @@
+ system_value("viewport_z_offset", 1)
+ system_value("viewport_scale", 3)
+ system_value("viewport_offset", 3)
++system_value("mesh_dispatch_dims", 3)
++system_value("mesh_scratch_address", 1, bit_sizes=[64])
+ # Pack xy scale and offset into a vec4 load (used by AMD NGG primitive culling)
+ system_value("cull_triangle_viewport_xy_scale_and_offset_amd", 4)
+ system_value("cull_line_viewport_xy_scale_and_offset_amd", 4)
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -154,6 +154,11 @@
+     * rasterizer has no conservative support (pre-Maxwell-B NVK). */
+    bool emulate_conservative_raster_with_gs;
+ 
++   /** Emulate mesh shaders with an injected geometry shader (the
++    * mesh stage is rewritten to a GS that executes the mesh body
++    * serially per workgroup and emits its primitives).  Set by
++    * drivers without mesh hardware (pre-Turing NVK). */
++   bool emulate_mesh_with_gs;
+ 
+    /** Acceleration structure build vtable for common BVH building. */
+    const struct vk_acceleration_structure_build_ops *as_build_ops;
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -39,6 +39,8 @@
+ #include "vk_shader.h"
+ #include "vk_shader_module.h"
+ 
++#include "glsl_types.h"
++#include "nir_deref.h"
+ #include "vk_util.h"
+ 
+ #include "nir_builder.h"
+@@ -2500,6 +2502,707 @@
+    return VK_SUCCESS;
+ }
+ 
++/* Mesh shader -> geometry shader emulation for hardware without a
++ * mesh path (pre-Turing NVK).  The mesh stage is replaced by a GS
++ * stage: one GS invocation per mesh workgroup (points draw)
++ * executes the mesh body serially over thread IDs, mesh outputs
++ * are redirected to a scratch buffer in VRAM (GS cannot use shared
++ * variables - SPIR-V only allows them in compute/mesh/task stages,
++ * and NVK's GS SPH layout has no room for user shared vars), and a
++ * final emit loop outputs the primitives through the GS.  Serial
++ * execution needs no barrier and is correct for
++ * barrier-separated mesh phases.  Subgroup operations, task
++ * shaders and user shared variables are out of scope and leave the
++ * pipeline untransformed (which then fails cleanly in the driver
++ * compiler on hardware without mesh support). */
++struct emu_mesh_pair {
++   nir_variable *mesh_var;
++   nir_variable *gs_var; /* NULL for primitive indices */
++   unsigned slot_offset_B; /* offset into the scratch buffer */
++   unsigned elem_stride_B;
++   unsigned member_offset_B; /* for position structs, else 0 */
++   bool per_primitive;
++   bool is_indices;
++   bool is_position_struct;
++};
++
++/* Packed size/alignment approximations (std430-style) used only for
++ * scratch slot layout; the layout is private to this transform. */
++static unsigned
++emu_type_align_B(const struct glsl_type *t)
++{
++   if (glsl_type_is_array(t))
++      return emu_type_align_B(glsl_get_array_element(t));
++   if (glsl_type_is_struct(t) || glsl_type_is_interface(t)) {
++      unsigned align = 4;
++      for (unsigned i = 0; i < glsl_get_length(t); i++)
++         align = MAX2(align, emu_type_align_B(glsl_get_struct_field(t, i)));
++      return align;
++   }
++   unsigned scalar_B = glsl_base_type_get_bit_size(glsl_get_base_type(t)) / 8;
++   unsigned elems = glsl_type_is_vector(t) ? glsl_get_vector_elements(t) : 1;
++   unsigned align = scalar_B;
++   while (align < scalar_B * elems && align < 16)
++      align *= 2;
++   return align;
++}
++
++static unsigned
++emu_type_size_B(const struct glsl_type *t)
++{
++   if (glsl_type_is_array(t)) {
++      unsigned elem_B = emu_type_size_B(glsl_get_array_element(t));
++      unsigned stride = align(elem_B,
++                              emu_type_align_B(glsl_get_array_element(t)));
++      return glsl_get_length(t) * stride;
++   }
++   if (glsl_type_is_struct(t) || glsl_type_is_interface(t)) {
++      unsigned off = 0;
++      for (unsigned i = 0; i < glsl_get_length(t); i++) {
++         const struct glsl_type *f = glsl_get_struct_field(t, i);
++         off = align(off, emu_type_align_B(f));
++         off += emu_type_size_B(f);
++      }
++      return align(off, emu_type_align_B(t));
++   }
++   unsigned scalar_B = glsl_base_type_get_bit_size(glsl_get_base_type(t)) / 8;
++   unsigned elems = glsl_type_is_vector(t) ? glsl_get_vector_elements(t) : 1;
++   return scalar_B * elems;
++}
++
++static unsigned
++emu_struct_field_offset_B(const struct glsl_type *t, unsigned field)
++{
++   unsigned off = 0;
++   for (unsigned i = 0; i <= field; i++) {
++      const struct glsl_type *f = glsl_get_struct_field(t, i);
++      off = align(off, emu_type_align_B(f));
++      if (i == field)
++         return off;
++      off += emu_type_size_B(f);
++   }
++   return off;
++}
++
++/* Compute the scratch address for an access through the given deref
++ * chain (array/struct followers only), given the slot base offset
++ * and the root type of the original mesh output variable. */
++static nir_def *
++emu_scratch_addr_for_deref(nir_builder *b, nir_deref_instr *orig,
++                           unsigned slot_offset_B,
++                           const struct glsl_type *root_type)
++{
++   nir_def *addr = nir_iadd_imm(b, nir_load_mesh_scratch_address(b),
++                                slot_offset_B);
++   nir_deref_path path;
++   nir_deref_path_init(&path, orig, NULL);
++   const struct glsl_type *cur_type = root_type;
++   for (unsigned i = 1; path.path[i]; i++) {
++      nir_deref_instr *f = path.path[i];
++      if (f->deref_type == nir_deref_type_array) {
++         const struct glsl_type *elem = glsl_get_array_element(cur_type);
++         unsigned stride = align(emu_type_size_B(elem),
++                                 emu_type_align_B(elem));
++         addr = nir_iadd(b, addr,
++                         nir_imul_imm(b, nir_u2u64(b, f->arr.index.ssa),
++                                      stride));
++         cur_type = elem;
++      } else if (f->deref_type == nir_deref_type_struct) {
++         addr = nir_iadd_imm(b, addr,
++                             emu_struct_field_offset_B(cur_type,
++                                                       f->strct.index));
++         cur_type = glsl_get_struct_field(cur_type, f->strct.index);
++      } else {
++         return NULL;
++      }
++   }
++   return addr;
++}
++
++static nir_def *
++emu_scratch_addr_for_index(nir_builder *b, unsigned slot_offset_B,
++                          unsigned elem_stride_B, nir_def *index,
++                          unsigned member_offset_B)
++{
++   nir_def *addr = nir_iadd_imm(b, nir_load_mesh_scratch_address(b),
++                                slot_offset_B + member_offset_B);
++   return nir_iadd(b, addr,
++                   nir_imul_imm(b, nir_u2u64(b, index), elem_stride_B));
++}
++
++static nir_def *
++emu_local_id_vec(nir_builder *b, nir_def *tid,
++                 unsigned lx, unsigned ly, unsigned lz)
++{
++   nir_def *x = lx > 1 ? nir_umod_imm(b, tid, lx) : tid;
++   nir_def *rem = lx > 1 ? nir_udiv_imm(b, tid, lx) : tid;
++   nir_def *y = ly > 1 ? nir_umod_imm(b, rem, ly) : rem;
++   nir_def *z = ly > 1 ? nir_udiv_imm(b, rem, ly) : rem;
++   return nir_vec3(b, x, y, z);
++}
++
++static VkResult
++vk_graphics_pipeline_emulate_mesh_with_gs(
++   struct vk_device *device,
++   struct vk_graphics_pipeline_compile_info *compile_info,
++   struct vk_pipeline_layout *pipeline_layout,
++   VkPipelineCreateFlags2KHR pipeline_flags)
++{
++   if (!device->emulate_mesh_with_gs)
++      return VK_SUCCESS;
++
++   int mesh_idx = -1;
++   for (uint32_t i = 0; i < compile_info->stage_count; i++) {
++      if (compile_info->stages[i].stage == MESA_SHADER_TASK)
++         return VK_SUCCESS; /* task shaders are phase 2 */
++      if (compile_info->stages[i].stage == MESA_SHADER_MESH)
++         mesh_idx = i;
++   }
++   if (mesh_idx < 0)
++      return VK_SUCCESS;
++
++   struct vk_pipeline_stage *mesh_stage = &compile_info->stages[mesh_idx];
++   if (mesh_stage->precomp == NULL)
++      return VK_SUCCESS;
++
++   const struct vk_device_shader_ops *ops = device->shader_ops;
++   const struct nir_shader_compiler_options *nir_options =
++      ops->get_nir_options(device->physical, MESA_SHADER_MESH,
++                           &mesh_stage->precomp->rs);
++   nir_shader *mesh_nir =
++      vk_pipeline_precomp_shader_get_nir(mesh_stage->precomp, nir_options);
++   if (mesh_nir == NULL)
++      return VK_SUCCESS;
++
++   /* Phase-1 restrictions, checked on the unmodified NIR. */
++   unsigned verts_per_prim;
++   enum mesa_prim out_prim;
++   switch (mesh_nir->info.mesh.primitive_type) {
++   /* GS hardware outputs strips; EndPrimitive starts a new strip,
++    * which maps mesh primitives one-to-one. */
++   case MESA_PRIM_POINTS:    verts_per_prim = 1; out_prim = MESA_PRIM_POINTS; break;
++   case MESA_PRIM_LINES:     verts_per_prim = 2; out_prim = MESA_PRIM_LINE_STRIP; break;
++   case MESA_PRIM_TRIANGLES: verts_per_prim = 3; out_prim = MESA_PRIM_TRIANGLE_STRIP; break;
++   default:
++      return VK_SUCCESS;
++   }
++   const unsigned max_verts_out = mesh_nir->info.mesh.max_vertices_out;
++   const unsigned max_prims_out = mesh_nir->info.mesh.max_primitives_out;
++   if (max_verts_out == 0 || max_prims_out == 0 ||
++       max_verts_out > 256 || max_prims_out > 256)
++      return VK_SUCCESS;
++
++   const unsigned local_size[3] = {
++      mesh_nir->info.workgroup_size[0],
++      mesh_nir->info.workgroup_size[1],
++      mesh_nir->info.workgroup_size[2],
++   };
++   const unsigned total_threads =
++      MAX2(1, local_size[0] * MAX2(1, local_size[1]) * MAX2(1, local_size[2]));
++
++   nir_function_impl *mesh_impl = nir_shader_get_entrypoint(mesh_nir);
++   if (nir_block_first_instr(nir_start_block(mesh_impl))->type ==
++       nir_instr_type_phi)
++      return VK_SUCCESS;
++
++   nir_foreach_variable_with_modes(var, mesh_nir, nir_var_mem_shared) {
++      (void)var;
++      return VK_SUCCESS; /* user shared vars are out of scope */
++   }
++
++   nir_foreach_function_impl(impl, mesh_nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
++            if (strstr(name, "subgroup") || strstr(name, "shuffle") ||
++                strstr(name, "ballot") || strstr(name, "read_invocation") ||
++                strstr(name, "quad") || strstr(name, "task_payload"))
++               return VK_SUCCESS;
++         }
++      }
++   }
++
++   nir_shader *nir = nir_shader_clone(NULL, mesh_nir);
++   if (nir == NULL)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++
++   struct emu_mesh_pair pairs[128];
++   unsigned pair_count = 0;
++   unsigned scratch_total_B = 0;
++   bool have_indices = false;
++
++   /* Snapshot the mesh output variables first: creating GS output
++    * variables below adds shader_out vars that must not be visited. */
++   nir_variable *mesh_out_vars[128];
++   unsigned mesh_out_count = 0;
++   nir_variable *var;
++   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
++      if (mesh_out_count < ARRAY_SIZE(mesh_out_vars))
++         mesh_out_vars[mesh_out_count++] = var;
++   }
++   for (unsigned out_i = 0; out_i < mesh_out_count; out_i++) {
++      var = mesh_out_vars[out_i];
++      if (pair_count >= ARRAY_SIZE(pairs)) {
++         ralloc_free(nir);
++         return VK_SUCCESS;
++      }
++      struct emu_mesh_pair *pair = &pairs[pair_count];
++      memset(pair, 0, sizeof(*pair));
++      pair->mesh_var = var;
++      pair->per_primitive = var->data.per_primitive;
++      pair->is_indices =
++         var->data.location == VARYING_SLOT_PRIMITIVE_INDICES;
++      pair->slot_offset_B = scratch_total_B;
++      scratch_total_B += align(emu_type_size_B(var->type), 16);
++      if (scratch_total_B > 32 * 1024) {
++         ralloc_free(nir);
++         return VK_SUCCESS;
++      }
++      if (pair->is_indices) {
++         const struct glsl_type *ielem = glsl_get_array_element(var->type);
++         pair->elem_stride_B = align(emu_type_size_B(ielem),
++                                     emu_type_align_B(ielem));
++         have_indices = true;
++         pair_count++;
++         continue;
++      }
++
++      if (!glsl_type_is_array(var->type)) {
++         ralloc_free(nir);
++         return VK_SUCCESS;
++      }
++      const struct glsl_type *elem = glsl_get_array_element(var->type);
++      pair->elem_stride_B = align(emu_type_size_B(elem),
++                                  emu_type_align_B(elem));
++      if (glsl_type_is_struct(elem)) {
++         /* Only bare gl_Position per-vertex structs in phase 1. */
++         if (pair->per_primitive || glsl_get_length(elem) != 1 ||
++             !glsl_type_is_vector(glsl_get_struct_field(elem, 0)) ||
++             glsl_get_vector_elements(glsl_get_struct_field(elem, 0)) != 4) {
++            ralloc_free(nir);
++            return VK_SUCCESS;
++         }
++         pair->is_position_struct = true;
++         nir_variable *pos_var = nir_variable_create(
++            nir, nir_var_shader_out, glsl_get_struct_field(elem, 0),
++            "gl_Position");
++         pos_var->data.location = VARYING_SLOT_POS;
++         pos_var->data.driver_location = VARYING_SLOT_POS;
++         pair->gs_var = pos_var;
++      } else {
++         nir_variable *gs_var = nir_variable_create(nir, nir_var_shader_out,
++                                                    elem, var->name);
++         gs_var->data = var->data;
++         gs_var->data.mode = nir_var_shader_out;
++         gs_var->data.per_primitive = false;
++         pair->gs_var = gs_var;
++      }
++      pair_count++;
++   }
++   if (pair_count == 0) {
++      ralloc_free(nir);
++      return VK_SUCCESS;
++   }
++
++   nir_variable *tid_var =
++      nir_local_variable_create(impl, glsl_uint_type(), "emu_tid");
++   nir_variable *vert_count_var =
++      nir_local_variable_create(impl, glsl_uint_type(), "emu_vert_count");
++   nir_variable *prim_count_var =
++      nir_local_variable_create(impl, glsl_uint_type(), "emu_prim_count");
++
++   /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
++    * outputs redirected to the scratch buffer, counts captured,
++    * barriers dropped (the body runs serially in the loop below). */
++   {
++      nir_builder b = nir_builder_create(impl);
++      nir_foreach_block_reverse_safe(block, impl) {
++         nir_foreach_instr_reverse_safe(instr, block) {
++            b.cursor = nir_before_instr(instr);
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++
++            switch (intr->intrinsic) {
++            case nir_intrinsic_load_local_invocation_id:
++               nir_def_replace(&intr->def,
++                               emu_local_id_vec(&b, nir_load_var(&b, tid_var),
++                                                local_size[0], local_size[1],
++                                                local_size[2]));
++               break;
++            case nir_intrinsic_load_local_invocation_index:
++               nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
++               break;
++            case nir_intrinsic_load_workgroup_id: {
++               nir_def *dims = nir_load_mesh_dispatch_dims(&b);
++               nir_def *lin = nir_load_primitive_id(&b);
++               nir_def *dx = nir_channel(&b, dims, 0);
++               nir_def *dy = nir_channel(&b, dims, 1);
++               nir_def *rem = nir_udiv(&b, lin, dx);
++               nir_def *wg = nir_vec3(&b, nir_umod(&b, lin, dx),
++                                      nir_umod(&b, rem, dy),
++                                      nir_udiv(&b, rem, dy));
++               nir_def_replace(&intr->def, wg);
++               break;
++            }
++            case nir_intrinsic_load_global_invocation_id: {
++               nir_def *local = emu_local_id_vec(&b, nir_load_var(&b, tid_var),
++                                                 local_size[0], local_size[1],
++                                                 local_size[2]);
++               nir_def *dims = nir_load_mesh_dispatch_dims(&b);
++               nir_def *lin = nir_load_primitive_id(&b);
++               nir_def *dx = nir_channel(&b, dims, 0);
++               nir_def *dy = nir_channel(&b, dims, 1);
++               nir_def *rem = nir_udiv(&b, lin, dx);
++               nir_def *gx = nir_iadd(&b,
++                  nir_imul_imm(&b, nir_umod(&b, lin, dx), local_size[0]),
++                  nir_channel(&b, local, 0));
++               nir_def *gy = nir_iadd(&b,
++                  nir_imul_imm(&b, nir_umod(&b, rem, dy), local_size[1]),
++                  nir_channel(&b, local, 1));
++               nir_def *gz = nir_iadd(&b,
++                  nir_imul_imm(&b, nir_udiv(&b, rem, dy), local_size[2]),
++                  nir_channel(&b, local, 2));
++               nir_def_replace(&intr->def, nir_vec3(&b, gx, gy, gz));
++               break;
++            }
++            case nir_intrinsic_load_num_workgroups:
++               nir_def_replace(&intr->def, nir_load_mesh_dispatch_dims(&b));
++               break;
++            case nir_intrinsic_load_workgroup_index:
++               nir_def_replace(&intr->def, nir_load_primitive_id(&b));
++               break;
++            case nir_intrinsic_store_deref:
++            case nir_intrinsic_load_deref:
++            case nir_intrinsic_store_output:
++            case nir_intrinsic_load_output: {
++               const bool is_store =
++                  intr->intrinsic == nir_intrinsic_store_deref ||
++                  intr->intrinsic == nir_intrinsic_store_output;
++               nir_deref_instr *orig = nir_src_as_deref(intr->src[0]);
++               nir_variable *orig_var =
++                  orig ? nir_deref_instr_get_variable(orig) : NULL;
++               struct emu_mesh_pair *pair = NULL;
++               for (unsigned i = 0; i < pair_count; i++) {
++                  if (pairs[i].mesh_var == orig_var) {
++                     pair = &pairs[i];
++                     break;
++                  }
++               }
++               if (pair == NULL)
++                  break; /* not a mesh output (shouldn't happen) */
++               nir_def *addr = emu_scratch_addr_for_deref(
++                  &b, orig, pair->slot_offset_B, pair->mesh_var->type);
++               if (addr == NULL) {
++                  ralloc_free(nir);
++                  return VK_SUCCESS;
++               }
++               if (is_store) {
++                  unsigned mask = nir_intrinsic_write_mask(intr);
++                  nir_def *value = intr->src[1].ssa;
++                  if (mask != BITFIELD_MASK(value->num_components)) {
++                     /* Partial writes would need read-modify-write;
++                      * out of scope for phase 1. */
++                     ralloc_free(nir);
++                     return VK_SUCCESS;
++                  }
++                  nir_store_global(&b, value, addr);
++                  nir_instr_remove(&intr->instr);
++               } else {
++                  const struct glsl_type *t = orig->type;
++                  nir_def *val = nir_load_global(
++                     &b, glsl_get_vector_elements(t),
++                     glsl_base_type_get_bit_size(glsl_get_base_type(t)),
++                     addr);
++                  nir_def_replace(&intr->def, val);
++               }
++               break;
++            }
++            case nir_intrinsic_set_vertex_and_primitive_count:
++               nir_store_var(&b, vert_count_var, intr->src[0].ssa, 0x1);
++               nir_store_var(&b, prim_count_var, intr->src[1].ssa, 0x1);
++               nir_instr_remove(&intr->instr);
++               break;
++            case nir_intrinsic_barrier:
++               nir_instr_remove(&intr->instr);
++               break;
++            default:
++               break;
++            }
++         }
++      }
++   }
++
++   /* Wrap the body in the per-thread loop: extract the original
++    * body, emit loop head, reinsert the body inside the loop. */
++   nir_builder b = nir_builder_create(impl);
++   nir_cf_list body_list;
++   b.cursor = nir_before_instr(nir_block_first_instr(nir_start_block(impl)));
++   nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
++                                        nir_after_impl(impl));
++   b.cursor = junction;
++   nir_store_var(&b, tid_var, nir_imm_int(&b, 0), 0x1);
++   nir_store_var(&b, vert_count_var, nir_imm_int(&b, 0), 0x1);
++   nir_store_var(&b, prim_count_var, nir_imm_int(&b, 0), 0x1);
++   nir_loop *loop = nir_push_loop(&b);
++   nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
++                                total_threads));
++   b.cursor = nir_cf_reinsert(&body_list, b.cursor);
++   nir_store_var(&b, tid_var,
++                 nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
++   nir_pop_loop(&b, loop);
++
++   /* Emit phase: one GS primitive per mesh primitive. */
++   {
++      nir_def *vc = nir_umin_imm(&b, nir_load_var(&b, vert_count_var),
++                                 max_verts_out);
++      nir_def *pc = nir_umin_imm(&b, nir_load_var(&b, prim_count_var),
++                                 max_prims_out);
++      nir_variable *pvar =
++         nir_local_variable_create(impl, glsl_uint_type(), "emu_prim");
++      nir_store_var(&b, pvar, nir_imm_int(&b, 0), 0x1);
++      nir_loop *loop2 = nir_push_loop(&b);
++      nir_break_if(&b, nir_uge(&b, nir_load_var(&b, pvar), pc));
++      nir_def *pidx = nir_load_var(&b, pvar);
++
++      nir_def *idxvec = NULL;
++      nir_def *idxdefs[3] = { NULL, NULL, NULL };
++      nir_def *valid = nir_imm_int(&b, 1);
++      if (have_indices) {
++         struct emu_mesh_pair *ipair = NULL;
++         for (unsigned i = 0; i < pair_count; i++) {
++            if (pairs[i].is_indices)
++               ipair = &pairs[i];
++         }
++         nir_def *iaddr = emu_scratch_addr_for_index(
++            &b, ipair->slot_offset_B, ipair->elem_stride_B, pidx, 0);
++         const struct glsl_type *itype =
++            glsl_get_array_element(ipair->mesh_var->type);
++         idxvec = nir_load_global(
++            &b, glsl_get_vector_elements(itype),
++            glsl_base_type_get_bit_size(glsl_get_base_type(itype)), iaddr);
++      }
++      for (unsigned s = 0; s < verts_per_prim; s++) {
++         nir_def *iv = idxvec != NULL
++            ? nir_channel(&b, idxvec, s)
++            : nir_iadd_imm(&b, nir_imul_imm(&b, pidx, verts_per_prim), s);
++         idxdefs[s] = iv;
++         valid = nir_iand(&b, valid,
++                          nir_bcsel(&b, nir_ult(&b, iv, vc),
++                                    nir_imm_int(&b, 1), nir_imm_int(&b, 0)));
++      }
++
++      nir_push_if(&b, nir_ine_imm(&b, valid, 0));
++      for (unsigned i = 0; i < pair_count; i++) {
++         struct emu_mesh_pair *pair = &pairs[i];
++         if (!pair->per_primitive || pair->gs_var == NULL)
++            continue;
++         nir_def *addr = emu_scratch_addr_for_index(
++            &b, pair->slot_offset_B, pair->elem_stride_B, pidx, 0);
++         const struct glsl_type *elem =
++            glsl_get_array_element(pair->mesh_var->type);
++         nir_def *val = nir_load_global(
++            &b, glsl_get_vector_elements(elem),
++            glsl_base_type_get_bit_size(glsl_get_base_type(elem)), addr);
++         nir_store_var(&b, pair->gs_var, val,
++                       BITFIELD_MASK(val->num_components));
++      }
++      for (unsigned s = 0; s < verts_per_prim; s++) {
++         for (unsigned i = 0; i < pair_count; i++) {
++            struct emu_mesh_pair *pair = &pairs[i];
++            if (pair->per_primitive || pair->gs_var == NULL)
++               continue;
++            nir_def *addr = emu_scratch_addr_for_index(
++               &b, pair->slot_offset_B, pair->elem_stride_B, idxdefs[s],
++               pair->member_offset_B);
++            const struct glsl_type *elem =
++               glsl_get_array_element(pair->mesh_var->type);
++            const struct glsl_type *lt = pair->is_position_struct
++               ? glsl_get_struct_field(elem, 0) : elem;
++            nir_def *val = nir_load_global(
++               &b, glsl_get_vector_elements(lt),
++               glsl_base_type_get_bit_size(glsl_get_base_type(lt)), addr);
++            if (pair->is_position_struct) {
++               /* GS rasterization on this hardware generation flips Y
++                * (verified with a plain GS pipeline); compensate. */
++               val = nir_vec4(&b, nir_channel(&b, val, 0),
++                              nir_fneg(&b, nir_channel(&b, val, 1)),
++                              nir_channel(&b, val, 2),
++                              nir_channel(&b, val, 3));
++            }
++            nir_store_var(&b, pair->gs_var, val,
++                          BITFIELD_MASK(val->num_components));
++         }
++         nir_emit_vertex(&b);
++      }
++      nir_end_primitive(&b);
++      nir_pop_if(&b, NULL);
++
++      nir_store_var(&b, pvar, nir_iadd_imm(&b, nir_load_var(&b, pvar), 1),
++                    0x1);
++      nir_pop_loop(&b, loop2);
++   }
++
++   /* The original mesh output variables are now dead (all accesses
++    * redirected to scratch); DCE their remaining deref chains and
++    * remove the variables so their locations do not collide with
++    * the GS outputs. */
++   NIR_PASS(_, nir, nir_opt_dce);
++   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
++
++   nir->info.stage = MESA_SHADER_GEOMETRY;
++   nir->info.gs.input_primitive = MESA_PRIM_POINTS;
++   nir->info.gs.output_primitive = out_prim;
++   nir->info.gs.vertices_in = 1;
++   nir->info.gs.vertices_out = verts_per_prim;
++   nir->info.gs.invocations = 1;
++   nir->info.gs.active_stream_mask = 1;
++   nir->info.gs.uses_end_primitive = true;
++   /* info.shared_size carries the scratch size for draw-time
++    * allocation sizing only; the GS itself must not allocate shared
++    * memory for it (user shared vars are illegal in GS and would
++    * collide with the SPH buffer).  Keep a copy in a variable the
++    * draw path can read via the shader's shared_size... but NAK
++    * would allocate SLM from it, so stash the size in the mesh
++    * section instead and zero shared_size. */
++   nir->info.mesh.max_vertices_out = scratch_total_B;
++   nir->info.shared_size = 0;
++   nir->info.workgroup_size[0] = 1;
++   nir->info.workgroup_size[1] = 1;
++   nir->info.workgroup_size[2] = 1;
++
++   /* Precomp for the transformed GS, keyed from the mesh key. */
++   blake3_hash gs_key;
++   {
++      struct mesa_blake3 ctx;
++      _mesa_blake3_init(&ctx);
++      _mesa_blake3_update(&ctx, mesh_stage->precomp->cache_key,
++                          sizeof(mesh_stage->precomp->cache_key));
++      const unsigned char salt = 0x4D;
++      _mesa_blake3_update(&ctx, &salt, sizeof(salt));
++      _mesa_blake3_final(&ctx, gs_key);
++   }
++   struct vk_pipeline_precomp_shader *gs_precomp =
++      vk_pipeline_precomp_shader_create(device, gs_key, sizeof(gs_key),
++                                        &mesh_stage->precomp->rs, nir, 0, NULL);
++   ralloc_free(nir);
++   if (gs_precomp == NULL)
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++   /* Replace the mesh stage with the GS stage in compile_info:
++    * remove at mesh_idx, then insert at the sorted GS position,
++    * fixing partition boundaries and part stage masks. */
++   uint32_t owner_part = 0;
++   for (uint32_t i = 0; i < compile_info->part_count; i++) {
++      if ((uint32_t)mesh_idx >= compile_info->partition[i])
++         owner_part = i;
++   }
++   compile_info->part_stages[owner_part] &=
++      ~mesa_to_vk_shader_stage(MESA_SHADER_MESH);
++   vk_pipeline_precomp_shader_unref(device, mesh_stage->precomp);
++
++   memmove(&compile_info->stages[mesh_idx],
++           &compile_info->stages[mesh_idx + 1],
++           (compile_info->stage_count - mesh_idx - 1) *
++              sizeof(*compile_info->stages));
++   compile_info->stage_count--;
++   for (uint32_t i = 1; i <= compile_info->part_count; i++) {
++      if (compile_info->partition[i] > (uint32_t)mesh_idx)
++         compile_info->partition[i]--;
++   }
++
++   uint32_t insert_at = compile_info->stage_count;
++   for (uint32_t i = 0; i < compile_info->stage_count; i++) {
++      if (compile_info->stages[i].stage > MESA_SHADER_GEOMETRY) {
++         insert_at = i;
++         break;
++      }
++   }
++   owner_part = 0;
++   for (uint32_t i = 0; i < compile_info->part_count; i++) {
++      if (insert_at >= compile_info->partition[i])
++         owner_part = i;
++   }
++   for (uint32_t i = 1; i <= compile_info->part_count; i++) {
++      if (compile_info->partition[i] >= insert_at)
++         compile_info->partition[i]++;
++   }
++   compile_info->part_stages[owner_part] |=
++      mesa_to_vk_shader_stage(MESA_SHADER_GEOMETRY);
++   memmove(&compile_info->stages[insert_at + 1], &compile_info->stages[insert_at],
++           (compile_info->stage_count - insert_at) * sizeof(*compile_info->stages));
++   struct vk_pipeline_stage *gs_stage = &compile_info->stages[insert_at];
++   memset(gs_stage, 0, sizeof(*gs_stage));
++   gs_stage->stage = MESA_SHADER_GEOMETRY;
++   gs_stage->precomp = gs_precomp;
++   memcpy(gs_stage->precomp_key, gs_key, sizeof(gs_stage->precomp_key));
++   compile_info->stage_count++;
++   for (uint32_t i = 0; i < compile_info->stage_count; i++)
++      compile_info->stage_to_index[compile_info->stages[i].stage] = i;
++
++   /* The GS-without-VS configuration DATA_ERRORs at the vertex
++    * array trigger on this hardware generation (verified with a
++    * plain VS-less GS pipeline), so inject a dummy VS when the
++    * pipeline has none. */
++   {
++      bool has_vs = false;
++      for (uint32_t i = 0; i < compile_info->stage_count; i++) {
++         if (compile_info->stages[i].stage == MESA_SHADER_VERTEX)
++            has_vs = true;
++      }
++      if (!has_vs) {
++         nir_builder vb =
++            nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
++                                           "emu-mesh-dummy-vs");
++         /* Intentionally no outputs: the GS reads no vertex inputs
++          * (its input size must match the VS output size). */
++         (void)0;
++
++         blake3_hash vs_key;
++         {
++            struct mesa_blake3 ctx;
++            _mesa_blake3_init(&ctx);
++            _mesa_blake3_update(&ctx, gs_precomp->cache_key,
++                                sizeof(gs_precomp->cache_key));
++            const unsigned char salt = 0x56;
++            _mesa_blake3_update(&ctx, &salt, sizeof(salt));
++            _mesa_blake3_final(&ctx, vs_key);
++         }
++         struct vk_pipeline_precomp_shader *vs_precomp =
++            vk_pipeline_precomp_shader_create(device, vs_key, sizeof(vs_key),
++                                              &gs_precomp->rs, vb.shader, 0, NULL);
++         ralloc_free(vb.shader);
++         if (vs_precomp == NULL)
++            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++         for (uint32_t i = 1; i <= compile_info->part_count; i++)
++            compile_info->partition[i]++;
++         compile_info->part_stages[0] |=
++            mesa_to_vk_shader_stage(MESA_SHADER_VERTEX);
++         memmove(&compile_info->stages[1], &compile_info->stages[0],
++                 compile_info->stage_count * sizeof(*compile_info->stages));
++         struct vk_pipeline_stage *vs_stage = &compile_info->stages[0];
++         memset(vs_stage, 0, sizeof(*vs_stage));
++         vs_stage->stage = MESA_SHADER_VERTEX;
++         vs_stage->precomp = vs_precomp;
++         memcpy(vs_stage->precomp_key, vs_key, sizeof(vs_stage->precomp_key));
++         compile_info->stage_count++;
++         for (uint32_t i = 0; i < compile_info->stage_count; i++)
++            compile_info->stage_to_index[compile_info->stages[i].stage] = i;
++      }
++   }
++
++
++   vk_graphics_pipeline_compute_shader_keys(compile_info, device,
++                                            pipeline_layout, pipeline_flags);
++   return VK_SUCCESS;
++}
++
++
+ static VkResult
+ vk_create_graphics_pipeline(struct vk_device *device,
+                             struct vk_pipeline_cache *cache,
+@@ -2636,15 +3339,26 @@
+       if (!is_library) {
+          const struct vk_rasterization_state *rs =
+             state_tmp.rs != NULL ? state_tmp.rs : &pipeline->linked.dynamic.rs;
++         /* Mesh pipelines have no input-assembly state (state_tmp.ia
++          * is NULL); the emulation helpers do not need a topology
++          * for them. */
++         VkPrimitiveTopology topology =
++            state_tmp.ia != NULL
++               ? (VkPrimitiveTopology)state_tmp.ia->primitive_topology
++               : VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+          result = vk_graphics_pipeline_emulate_vs_layer(
+             device, &compile_info, pipeline_layout, pipeline_flags,
+-            (VkPrimitiveTopology)state_tmp.ia->primitive_topology,
++            topology,
+             rs->conservative_mode,
+             rs->extra_primitive_overestimation_size,
+             rs->polygon_mode);
+          if (result != VK_SUCCESS)
+             goto fail_stages;
+ 
++         result = vk_graphics_pipeline_emulate_mesh_with_gs(
++            device, &compile_info, pipeline_layout, pipeline_flags);
++         if (result != VK_SUCCESS)
++            goto fail_stages;
+       }
+ 
+       result = vk_graphics_pipeline_compile_shaders(device, cache,
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c
+@@ -16,6 +16,7 @@
+ #include "nv_push_cl90c0.h"
+ #include "cla0c0.h"
+ #include "nv_push_clb197.h"
++#include "clb097.h"
+ 
+ static VkResult
+ nvk_cmd_bind_map_buffer(struct vk_command_buffer *vk_cmd,
+@@ -52,6 +53,8 @@
+    dev->meta.use_gs_for_layer = pdev->info.cls_eng3d < MAXWELL_B;
+    dev->vk.emulate_vs_layer_with_gs = pdev->info.cls_eng3d < MAXWELL_B;
+    dev->vk.emulate_conservative_raster_with_gs = pdev->info.cls_eng3d < MAXWELL_B;
++   dev->vk.emulate_mesh_with_gs =
++      pdev->info.cls_eng3d >= MAXWELL_A && pdev->info.cls_eng3d < TURING_A;
+    dev->meta.use_rect_list_pipeline = true;
+    dev->meta.cmd_bind_map_buffer = nvk_cmd_bind_map_buffer;
+    dev->meta.max_bind_map_buffer_size_B = 64 * 1024; /* TODO */
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -267,7 +267,7 @@
+       .EXT_legacy_vertex_attributes = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_mesh_shader = info->cls_eng3d >= TURING_A,
++      .EXT_mesh_shader = info->cls_eng3d >= MAXWELL_A,
+       .EXT_map_memory_placed = true,
+       .EXT_memory_budget = true,
+       .EXT_multi_draw = true,
+@@ -729,7 +729,7 @@
+ 
+       /* VK_EXT_mesh_shader */
+       .taskShader = info->cls_eng3d >= TURING_A,
+-      .meshShader = info->cls_eng3d >= TURING_A,
++      .meshShader = info->cls_eng3d >= MAXWELL_A,
+       .multiviewMeshShader = info->cls_eng3d >= TURING_A,
+       .primitiveFragmentShadingRateMeshShader = info->cls_eng3d >= TURING_A,
+       /* TODO: Implement TASK_SHADER_INVOCATIONS_BIT_EXT & MESH_SHADER_INVOCATIONS_BIT_EXT */
+--- a/src/nouveau/vulkan/nvk_cmd_buffer.h
++++ b/src/nouveau/vulkan/nvk_cmd_buffer.h
+@@ -68,8 +68,12 @@
+ 
+    uint64_t printf_buffer_addr;
+ 
++   /* Scratch buffer for the pre-Turing mesh-via-GS emulation (mesh
++    * outputs are staged here because GS cannot use shared vars). */
++   uint64_t mesh_scratch_addr;
++
+    /* enfore total structure alignment to 0x100 as needed pre pascal */
+-   uint8_t __padding[0x88];
++   uint8_t __padding[0x80];
+ 
+    /*
+     * Arrays with dynamic (shader-provided) indices need to fit in a single
+--- a/src/nouveau/vulkan/nvk_mme.h
++++ b/src/nouveau/vulkan/nvk_mme.h
+@@ -45,6 +45,7 @@
+    NVK_MME_DRAW_MESH_INDIRECT,
+    NVK_MME_DRAW_MESH_INDIRECT_COUNT,
+    NVK_MME_LAUNCH_GRID_INDIRECT,
++   NVK_MME_SET_MESH_DIMS,
+ 
+    NVK_MME_COUNT,
+ };
+@@ -258,6 +259,7 @@
+ void nvk_mme_set_z_clamp(struct mme_builder *b);
+ void nvk_mme_set_statistics_counters(struct mme_builder *b);
+ void nvk_mme_draw_mesh(struct mme_builder *b);
++void nvk_mme_set_mesh_dims(struct mme_builder *b);
+ void nvk_mme_draw_mesh_indirect(struct mme_builder *b);
+ void nvk_mme_draw_mesh_indirect_count(struct mme_builder *b);
+ void nvk_mme_launch_grid_indirect(struct mme_builder *b);
+--- a/src/nouveau/vulkan/nvk_mme.c
++++ b/src/nouveau/vulkan/nvk_mme.c
+@@ -41,6 +41,7 @@
+    [NVK_MME_DRAW_MESH_INDIRECT]            = nvk_mme_draw_mesh_indirect,
+    [NVK_MME_DRAW_MESH_INDIRECT_COUNT]      = nvk_mme_draw_mesh_indirect_count,
+    [NVK_MME_LAUNCH_GRID_INDIRECT]          = nvk_mme_launch_grid_indirect,
++   [NVK_MME_SET_MESH_DIMS]                 = nvk_mme_set_mesh_dims,
+ };
+ 
+ static const struct nvk_mme_test_case *mme_tests[NVK_MME_COUNT] = {
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -1401,6 +1401,9 @@
+    case nir_intrinsic_load_mesh_dispatch_dims:
+       return lower_sysval_to_root_table(b, intrin, draw.mesh.group_count, ctx);
+ 
++   case nir_intrinsic_load_mesh_scratch_address:
++      return lower_sysval_to_root_table(b, intrin, mesh_scratch_addr, ctx);
++
+    case nir_intrinsic_load_viewport_offset:
+       return lower_sysval_to_root_table(b, intrin, draw.viewport_offset, ctx);
+ 
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -5913,6 +5913,30 @@
+    mme_free_reg(b, task_count);
+ }
+ 
++/* Writes the mesh dispatch dimensions (x, y, z from the fifo) into
++ * the root descriptor table in cb0 scratch.  Used by the pre-Turing
++ * mesh-via-GS emulation, whose GS decomposes gl_PrimitiveIDIn by
++ * these dimensions to recover gl_WorkGroupID. */
++void
++nvk_mme_set_mesh_dims(struct mme_builder *b)
++{
++   struct mme_value group_count_x = mme_load(b);
++   struct mme_value group_count_y = mme_load(b);
++   struct mme_value group_count_z = mme_load(b);
++
++   struct mme_draw_mesh_params params = {
++      .group_count_x = group_count_x,
++      .group_count_y = group_count_y,
++      .group_count_z = group_count_z,
++      .draw_index = mme_zero(),
++   };
++   nvk_mme_build_set_draw_mesh_params(b, &params);
++
++   mme_free_reg(b, group_count_z);
++   mme_free_reg(b, group_count_y);
++   mme_free_reg(b, group_count_x);
++}
++
+ void
+ nvk_mme_draw_mesh(struct mme_builder *b)
+ {
+@@ -5927,10 +5951,57 @@
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+ 
+-   assert(nvk_cmd_buffer_3d_cls(cmd) >= TURING_A);
++   if (nvk_cmd_buffer_3d_cls(cmd) < TURING_A) {
++      /* Allocate the mesh emulation scratch buffer and publish its
++       * address in the root table before flushing state (the flush
++       * uploads the root table). */
++      struct nvk_cmd_mem *scratch_mem;
++      VkResult result = nvk_cmd_buffer_alloc_mem(cmd, false, &scratch_mem);
++      if (result != VK_SUCCESS) {
++         vk_command_buffer_set_error(&cmd->vk, result);
++         return;
++      }
++      nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
++                                    mesh_scratch_addr,
++                                    scratch_mem->mem->va->addr);
++   }
+ 
+    nvk_cmd_flush_gfx_state(cmd);
+ 
++   if (nvk_cmd_buffer_3d_cls(cmd) < TURING_A) {
++      /* Emulated mesh (see vk_graphics_pipeline_emulate_mesh_with_gs):
++       * the pipeline's mesh stage was rewritten to a geometry shader
++       * that runs one invocation per workgroup.  Publish the dispatch
++       * dimensions to the root table, then draw one point per
++       * workgroup; gl_PrimitiveIDIn in the GS is the linear
++       * workgroup index. */
++      /* Mesh pipelines have no IA state, so the topology dirty bit
++       * is never set at bind and SET_PRIMITIVE_TOPOLOGY may hold a
++       * stale value; the emulated GS expects point input. */
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
++      P_MTHD(p, NV9097, SET_PRIMITIVE_TOPOLOGY);
++      P_INLINE_DATA(p, vk_to_nv9097_primitive_topology(
++                         VK_PRIMITIVE_TOPOLOGY_POINT_LIST));
++
++      p = nvk_cmd_buffer_push(cmd, 4);
++      P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
++      P_INLINE_DATA(p, x);
++      P_INLINE_DATA(p, y);
++      P_INLINE_DATA(p, z);
++
++      uint64_t total = (uint64_t)x * y * z;
++      if (total > 0) {
++         p = nvk_cmd_buffer_push(cmd, 6);
++         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
++         P_INLINE_DATA(p, 0 /* draw_index */);
++         P_INLINE_DATA(p, (uint32_t)MIN2(total, 0xffffffffull));
++         P_INLINE_DATA(p, 1 /* instanceCount */);
++         P_INLINE_DATA(p, 0 /* firstVertex */);
++         P_INLINE_DATA(p, 0 /* firstInstance */);
++      }
++      return;
++   }
++
+    struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
+    P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_MESH));
+    P_INLINE_DATA(p, x);
