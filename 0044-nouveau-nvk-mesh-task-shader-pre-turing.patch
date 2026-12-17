@@ -1818,7 +1818,23 @@
  #include "nv_push_cl9297.h"
  #include "nv_push_cl90b5.h"
  #include "nv_push_cl90c0.h"
-@@ -5951,6 +5953,9 @@
+@@ -4895,6 +4897,15 @@
+    STATIC_ASSERT(NV9097_SET_RT_LAYER_CONTROL_V_SELECTS_LAYER == 0);
+    mme_mthd(b, NV9097_SET_RT_LAYER);
+    mme_emit(b, view_index);
++
++   if (b->devinfo->cls_eng3d < TURING_A) {
++      /* Pre-Turing stages read draw.view_index from the root
++       * table (CB0); the constant cache can serve the previous
++       * view's value, so flush it between views (same issue as
++       * draw.draw_index in per-launch mesh draws). */
++      mme_mthd(b, NV9097_INVALIDATE_SHADER_CACHES);
++      mme_emit(b, mme_imm(1 << 12)); /* .constant */
++   }
+ }
+ 
+ static void
+@@ -5951,6 +5962,9 @@
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
  
@@ -1828,7 +1844,7 @@
     if (nvk_cmd_buffer_3d_cls(cmd) < TURING_A) {
        /* Allocate the mesh emulation scratch buffer and publish its
         * address in the root table before flushing state (the flush
-@@ -5961,9 +5966,30 @@
+@@ -5961,9 +5975,30 @@
           vk_command_buffer_set_error(&cmd->vk, result);
           return;
        }
@@ -1859,7 +1875,7 @@
     }
  
     nvk_cmd_flush_gfx_state(cmd);
-@@ -5983,6 +6009,100 @@
+@@ -5983,6 +6018,163 @@
        P_INLINE_DATA(p, vk_to_nv9097_primitive_topology(
                           VK_PRIMITIVE_TOPOLOGY_POINT_LIST));
  
@@ -1869,91 +1885,154 @@
 +          * total to scratch.  Dispatch with an explicit root
 +          * (mirrored graphics descriptor state) so the compute
 +          * state is left untouched, then sync before the GS
-+          * draw reads scratch. */
-+         struct nvk_descriptor_state task_desc =
-+            cmd->state.gfx.descriptors;
-+         const uint32_t base_wg[3] = { 0, 0, 0 };
-+         const uint32_t group_count[3] = { x, y, z };
-+         nvk_descriptor_state_set_root_array(cmd, &task_desc,
-+                                             cs.base_group, 0, 3, base_wg);
-+         nvk_descriptor_state_set_root_array(cmd, &task_desc,
-+                                             cs.group_count, 0, 3, group_count);
-+         nvk_cmd_dispatch_with_root_and_desc(
-+            cmd, cmd->state.gfx.mesh_task_shader, &task_desc,
-+            task_desc.root, sizeof(task_desc.root), x, y, z);
-+
-+         {
-+            VkMemoryBarrier2 bar = {
-+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-+               .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-+                               VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
-+               .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-+               .dstStageMask = VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
-+                               VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
-+               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
-+                                VK_ACCESS_2_MEMORY_WRITE_BIT,
-+            };
-+            VkDependencyInfo dep = {
-+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-+               .memoryBarrierCount = 1,
-+               .pMemoryBarriers = &bar,
-+            };
-+            nvk_cmd_flush_wait_dep(cmd, &dep, true);
++          * draw reads scratch.
++          *
++          * Multiview: the task shader runs once per view (it
++          * may read gl_ViewIndex and launch different payloads
++          * per view) into a fresh scratch allocation per view,
++          * with the MME view replication below suppressed
++          * (VIEW_MASK scratch zeroed) since views are looped
++          * here instead. */
++         const uint32_t view_mask = cmd->state.gfx.render.view_mask;
++         if (view_mask != 0) {
++            p = nvk_cmd_buffer_push(cmd, 2);
++            P_MTHD(p, NV9097, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_VIEW_MASK));
++            P_INLINE_DATA(p, 0);
 +         }
++         bool first_view = true;
++         for (uint32_t view = 0; view < (view_mask ? 32u : 1u); view++) {
++            if (view_mask && !(view_mask & (1u << view)))
++               continue;
 +
-+         p = nvk_cmd_buffer_push(cmd, 2);
-+         P_IMMD_WORD(p, NVA0C0, WAIT_FOR_IDLE, 0);
-+         __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
++            struct nvk_cmd_mem *view_scratch_mem;
++            VkResult result = nvk_cmd_buffer_alloc_mem(cmd, false,
++                                                       &view_scratch_mem);
++            if (result != VK_SUCCESS) {
++               vk_command_buffer_set_error(&cmd->vk, result);
++               return;
++            }
++            const uint64_t view_scratch_addr =
++               view_scratch_mem->mem->va->addr;
++            memset(view_scratch_mem->mem->map, 0, 4096);
++            ((uint32_t *)view_scratch_mem->mem->map)[1] = 1;
++            nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
++                                          mesh_scratch_addr,
++                                          view_scratch_addr);
++            nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
++                                          draw.view_index, view);
 +
-+         p = nvk_cmd_buffer_push(cmd, 2);
-+         P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
-+               .data = DATA_TRUE,
-+               .flush_data = FLUSH_DATA_TRUE,
-+            });
-+         P_IMMD(p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
-+               .lines = LINES_ALL,
-+            });
++            if (!first_view) {
++               /* draw.view_index in the root table changed;
++                * flush the constant cache so the task compute
++                * shader reads the current view. */
++               p = nvk_cmd_buffer_push(cmd, 2);
++               P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
++                     .constant = true,
++                  });
++            }
 +
-+         if (per_launch_mode) {
-+            const uint64_t launches = (uint64_t)x * y * z;
-+            for (uint64_t k = 0; k < launches; k++) {
-+               if (k > 0) {
-+                  /* The MME updates draw.draw_index in the root
-+                   * table between draws; flush the constant cache
-+                   * so the GS reads the current launch's index. */
++            struct nvk_descriptor_state task_desc =
++               cmd->state.gfx.descriptors;
++            const uint32_t base_wg[3] = { 0, 0, 0 };
++            const uint32_t group_count[3] = { x, y, z };
++            nvk_descriptor_state_set_root_array(cmd, &task_desc,
++                                                cs.base_group, 0, 3, base_wg);
++            nvk_descriptor_state_set_root_array(cmd, &task_desc,
++                                                cs.group_count, 0, 3, group_count);
++            nvk_cmd_dispatch_with_root_and_desc(
++               cmd, cmd->state.gfx.mesh_task_shader, &task_desc,
++               task_desc.root, sizeof(task_desc.root), x, y, z);
++
++            {
++               VkMemoryBarrier2 bar = {
++                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++                  .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                                  VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
++                  .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
++                  .dstStageMask = VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++                                  VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
++                  .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
++                                   VK_ACCESS_2_MEMORY_WRITE_BIT,
++               };
++               VkDependencyInfo dep = {
++                  .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++                  .memoryBarrierCount = 1,
++                  .pMemoryBarriers = &bar,
++               };
++               nvk_cmd_flush_wait_dep(cmd, &dep, true);
++            }
++
++            p = nvk_cmd_buffer_push(cmd, 2);
++            P_IMMD_WORD(p, NVA0C0, WAIT_FOR_IDLE, 0);
++            __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
++
++            p = nvk_cmd_buffer_push(cmd, 2);
++            P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
++                  .data = DATA_TRUE,
++                  .flush_data = FLUSH_DATA_TRUE,
++                  .constant = view_mask != 0,
++               });
++            P_IMMD(p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
++                  .lines = LINES_ALL,
++               });
++
++            /* Upload the graphics root table for this view
++             * (fresh scratch address and view index). */
++            nvk_cmd_flush_gfx_state(cmd);
++
++            /* With the MME view loop suppressed, select the
++             * render target layer for this view here. */
++            p = nvk_cmd_buffer_push(cmd, 2);
++            P_IMMD(p, NV9097, SET_RT_LAYER, {
++                  .v = view,
++               });
++
++            if (per_launch_mode) {
++               const uint64_t launches = (uint64_t)x * y * z;
++               for (uint64_t k = 0; k < launches; k++) {
++                  if (k > 0) {
++                     /* The MME updates draw.draw_index in the root
++                      * table between draws; flush the constant cache
++                      * so the GS reads the current launch's index. */
++                     p = nvk_cmd_buffer_push(cmd, 2);
++                     P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
++                           .constant = true,
++                        });
++                  }
++                  p = nvk_cmd_buffer_push(cmd, 1);
++                  P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
++                  nv_push_update_count(p, 3);
++                  nvk_cmd_buffer_push_indirect(cmd,
++                                               view_scratch_addr + 16 + k * 16, 12);
++
 +                  p = nvk_cmd_buffer_push(cmd, 2);
-+                  P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
-+                        .constant = true,
-+                     });
++                  P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
++                  P_INLINE_DATA(p, (uint32_t)k /* draw_index */);
++                  nv_push_update_count(p, 4);
++                  nvk_cmd_buffer_push_indirect(cmd,
++                                               view_scratch_addr + 2048 + k * 16, 16);
 +               }
++            } else {
++               /* Dims and draw params come from scratch (written by the
++                * task shader): slot 0 dims at +16, {total,1,0,0} at +0. */
 +               p = nvk_cmd_buffer_push(cmd, 1);
 +               P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
 +               nv_push_update_count(p, 3);
-+               nvk_cmd_buffer_push_indirect(cmd,
-+                                            scratch_addr + 16 + k * 16, 12);
++               nvk_cmd_buffer_push_indirect(cmd, view_scratch_addr + 16, 12);
 +
 +               p = nvk_cmd_buffer_push(cmd, 2);
 +               P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
-+               P_INLINE_DATA(p, (uint32_t)k /* draw_index */);
++               P_INLINE_DATA(p, 0 /* draw_index */);
 +               nv_push_update_count(p, 4);
-+               nvk_cmd_buffer_push_indirect(cmd,
-+                                            scratch_addr + 2048 + k * 16, 16);
++               nvk_cmd_buffer_push_indirect(cmd, view_scratch_addr, 16);
 +            }
-+            return;
++            first_view = false;
 +         }
-+
-+         /* Dims and draw params come from scratch (written by the
-+          * task shader): slot 0 dims at +16, {total,1,0,0} at +0. */
-+         p = nvk_cmd_buffer_push(cmd, 1);
-+         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
-+         nv_push_update_count(p, 3);
-+         nvk_cmd_buffer_push_indirect(cmd, scratch_addr + 16, 12);
-+
-+         p = nvk_cmd_buffer_push(cmd, 2);
-+         P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
-+         P_INLINE_DATA(p, 0 /* draw_index */);
-+         nv_push_update_count(p, 4);
-+         nvk_cmd_buffer_push_indirect(cmd, scratch_addr, 16);
++         if (view_mask != 0) {
++            p = nvk_cmd_buffer_push(cmd, 2);
++            P_MTHD(p, NV9097, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_VIEW_MASK));
++            P_INLINE_DATA(p, view_mask);
++         }
 +         return;
 +      }
 +
@@ -1962,15 +2041,18 @@
        P_INLINE_DATA(p, x);
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
-@@ -728,7 +728,7 @@
+@@ -728,9 +728,9 @@
        .memoryUnmapReserve = true,
  
        /* VK_EXT_mesh_shader */
 -      .taskShader = info->cls_eng3d >= TURING_A,
 +      .taskShader = info->cls_eng3d >= MAXWELL_A,
        .meshShader = info->cls_eng3d >= MAXWELL_A,
-       .multiviewMeshShader = info->cls_eng3d >= TURING_A,
+-      .multiviewMeshShader = info->cls_eng3d >= TURING_A,
++      .multiviewMeshShader = info->cls_eng3d >= MAXWELL_A,
        .primitiveFragmentShadingRateMeshShader = info->cls_eng3d >= TURING_A,
+       /* TODO: Implement TASK_SHADER_INVOCATIONS_BIT_EXT & MESH_SHADER_INVOCATIONS_BIT_EXT */
+       .meshShaderQueries = false,
 --- a/src/nouveau/vulkan/nvk_shader.c
 +++ b/src/nouveau/vulkan/nvk_shader.c
 @@ -1425,7 +1425,18 @@
