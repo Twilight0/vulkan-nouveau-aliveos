@@ -1,11 +1,12 @@
 /* Test VK_EXT_device_generated_commands DRAW_COUNT token
  * (deviceGeneratedCommandsMultiDrawIndirectCount) on NVK:
  * one sequence whose preprocess entry commands N indirect draws.
- * The VS shifts the triangle by gl_InstanceIndex and the FS encodes
- * the instance index in red, so readback tells exactly how many of
- * the generated draws executed:
+ * The VS shifts the triangle by gl_InstanceIndex (= firstInstance
+ * from each draw struct, set to the draw slot here) and the FS
+ * encodes the instance index in red, so readback tells exactly
+ * how many of the generated draws executed:
  *   count=3: left strip = instance 1, rest = instance 2
- *   count=1: everywhere covered = instance 0, right strip uncovered
+ *   count=1: everywhere covered = instance 0 (red 0)
  *   count=0: nothing drawn (alpha stays at clear 0)
  */
 #include <stdio.h>
@@ -334,7 +335,7 @@ int main(void)
         CHECK(vkMapMemory(dev, draws_mem, 0, VK_WHOLE_SIZE, 0, &draws_map));
         VkDrawIndirectCommand *draws = draws_map;
         for (int i = 0; i < 4; i++)
-            draws[i] = (VkDrawIndirectCommand) { 3, 1, 0, 0 };
+            draws[i] = (VkDrawIndirectCommand) { 3, 1, 0, (uint32_t)i };
         CHECK(vkMapMemory(dev, indirect_mem, 0, VK_WHOLE_SIZE, 0, &indirect_map));
         ((uint32_t *)indirect_map)[0] = 0; /* execution set index */
         void *seq_map;
@@ -444,7 +445,7 @@ int main(void)
         CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
         VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         CHECK(vkBeginCommandBuffer(cmd, &bi));
-        VkClearValue clear = { .color = { 0, 0, 0, 0 } };
+        VkClearValue clear = { .color = { { 0, 0, 0, 0 } } };
         VkRenderPassBeginInfo rpbi = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp,
             .framebuffer = fb, .renderArea = { {0, 0}, { W, H } },
@@ -499,12 +500,195 @@ int main(void)
                cases[tc].name, left[0], left[3], mid[0], mid[3], right[0], right[3]);
         int ok;
         if (cases[tc].count == 3)
+            /* draws 0,1,2 execute (firstInstance = draw slot):
+             * left is last covered by instance 1 (R~102), mid/right
+             * by instance 2 (R~204) */
             ok = left[3] == 255 && left[0] > 80 && left[0] < 130 &&
                  mid[0] > 180 && right[0] > 180;
         else if (cases[tc].count == 1)
-            ok = left[3] == 255 && left[0] < 55 && mid[0] < 55 && right[3] == 0;
+            /* only draw 0 executes: instance 0 everywhere covered */
+            ok = left[3] == 255 && left[0] == 0 && mid[0] == 0 && right[0] == 0;
         else
             ok = left[3] == 0 && mid[3] == 0 && right[3] == 0;
+        printf("  -> %s\n", ok ? "OK" : "FAIL");
+        if (!ok) failures++;
+        vkUnmapMemory(dev, readback_mem);
+    }
+
+    /* Indexed variant: DRAW_INDEXED_COUNT token, count=2.  Draws 0,1
+     * execute (firstInstance = draw slot), so every sampled point is
+     * last covered by instance 1 (R~102). */
+    {
+        VkBuffer idraws_buf, iindex_buf, ipreprocess_buf;
+        VkDeviceMemory idraws_mem, iindex_mem, ipreprocess_mem;
+        void *idraws_map, *iindex_map;
+        {
+            VkBufferCreateInfo ci = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = 4 * sizeof(VkDrawIndexedIndirectCommand),
+                .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            CHECK(vkCreateBuffer(dev, &ci, NULL, &idraws_buf));
+            VkMemoryRequirements mr;
+            vkGetBufferMemoryRequirements(dev, idraws_buf, &mr);
+            uint32_t mt = find_memtype(pd, mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo mai = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = mr.size, .memoryTypeIndex = mt };
+            CHECK(vkAllocateMemory(dev, &mai, NULL, &idraws_mem));
+            CHECK(vkBindBufferMemory(dev, idraws_buf, idraws_mem, 0));
+            CHECK(vkMapMemory(dev, idraws_mem, 0, VK_WHOLE_SIZE, 0, &idraws_map));
+            VkDrawIndexedIndirectCommand *idraws = idraws_map;
+            for (int i = 0; i < 4; i++)
+                idraws[i] = (VkDrawIndexedIndirectCommand) { 3, 1, 0, 0, (uint32_t)i };
+        }
+        {
+            VkBufferCreateInfo ci = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = 3 * sizeof(uint32_t),
+                .usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            CHECK(vkCreateBuffer(dev, &ci, NULL, &iindex_buf));
+            VkMemoryRequirements mr;
+            vkGetBufferMemoryRequirements(dev, iindex_buf, &mr);
+            uint32_t mt = find_memtype(pd, mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo mai = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = mr.size, .memoryTypeIndex = mt };
+            CHECK(vkAllocateMemory(dev, &mai, NULL, &iindex_mem));
+            CHECK(vkBindBufferMemory(dev, iindex_buf, iindex_mem, 0));
+            CHECK(vkMapMemory(dev, iindex_mem, 0, VK_WHOLE_SIZE, 0, &iindex_map));
+            uint32_t idx[3] = { 0, 1, 2 };
+            memcpy(iindex_map, idx, sizeof(idx));
+        }
+
+        VkIndirectCommandsLayoutEXT ilayout;
+        {
+            VkIndirectCommandsExecutionSetTokenEXT eset = {
+                .type = VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT,
+                .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            };
+            VkIndirectCommandsLayoutTokenEXT toks[2] = {
+                { .sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+                  .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_EXECUTION_SET_EXT,
+                  .data = { .pExecutionSet = &eset }, .offset = 0 },
+                { .sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+                  .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_COUNT_EXT,
+                  .offset = 16 },
+            };
+            VkIndirectCommandsLayoutCreateInfoEXT ci = {
+                .sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+                .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                .indirectStride = 32,
+                .pipelineLayout = playout,
+                .tokenCount = 2, .pTokens = toks,
+            };
+            CHECK(create_layout(dev, &ci, NULL, &ilayout));
+        }
+
+        VkDeviceSize ipreprocess_size = 0;
+        {
+            VkGeneratedCommandsMemoryRequirementsInfoEXT info = {
+                .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_MEMORY_REQUIREMENTS_INFO_EXT,
+                .indirectExecutionSet = ies,
+                .indirectCommandsLayout = ilayout,
+                .maxSequenceCount = 1,
+                .maxDrawCount = 4,
+            };
+            VkMemoryRequirements2 mr2 = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+            get_mem_req(dev, &info, &mr2);
+            ipreprocess_size = mr2.memoryRequirements.size;
+            VkBufferCreateInfo ci = {
+                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                .size = ipreprocess_size,
+                .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            };
+            CHECK(vkCreateBuffer(dev, &ci, NULL, &ipreprocess_buf));
+            uint32_t mt = find_memtype(pd, mr2.memoryRequirements.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo mai = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = ipreprocess_size, .memoryTypeIndex = mt };
+            CHECK(vkAllocateMemory(dev, &mai, NULL, &ipreprocess_mem));
+            CHECK(vkBindBufferMemory(dev, ipreprocess_buf, ipreprocess_mem, 0));
+        }
+
+        VkDrawIndirectCountIndirectCommandEXT *iseq =
+            (VkDrawIndirectCountIndirectCommandEXT *)((char *)indirect_map + 16);
+        *iseq = (VkDrawIndirectCountIndirectCommandEXT) {
+            .bufferAddress = buffer_addr(dev, idraws_buf),
+            .stride = sizeof(VkDrawIndexedIndirectCommand),
+            .commandCount = 2,
+        };
+
+        VkCommandBuffer cmd;
+        VkCommandBufferAllocateInfo cai = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        CHECK(vkAllocateCommandBuffers(dev, &cai, &cmd));
+        VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        CHECK(vkBeginCommandBuffer(cmd, &bi));
+        VkClearValue clear = { .color = { { 0, 0, 0, 0 } } };
+        VkRenderPassBeginInfo rpbi = {
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp,
+            .framebuffer = fb, .renderArea = { {0, 0}, { W, H } },
+            .clearValueCount = 1, .pClearValues = &clear,
+        };
+        vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindIndexBuffer(cmd, iindex_buf, 0, VK_INDEX_TYPE_UINT32);
+        VkGeneratedCommandsInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+            .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+            .indirectExecutionSet = ies,
+            .indirectCommandsLayout = ilayout,
+            .indirectAddress = indirect_addr,
+            .indirectAddressSize = 32,
+            .preprocessAddress = buffer_addr(dev, ipreprocess_buf),
+            .preprocessSize = ipreprocess_size,
+            .maxSequenceCount = 1,
+            .sequenceCountAddress = seqcount_addr,
+            .maxDrawCount = 4,
+        };
+        exec_cmds(cmd, VK_FALSE, &info);
+        vkCmdEndRenderPass(cmd);
+        VkBufferImageCopy bic = {
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { W, H, 1 },
+        };
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_GENERAL, readback_buf, 1, &bic);
+        CHECK(vkEndCommandBuffer(cmd));
+        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                            .commandBufferCount = 1, .pCommandBuffers = &cmd };
+        CHECK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE));
+        CHECK(vkQueueWaitIdle(q));
+        vkFreeCommandBuffers(dev, pool, 1, &cmd);
+
+        void *bp;
+        CHECK(vkMapMemory(dev, readback_mem, 0, VK_WHOLE_SIZE, 0, &bp));
+        const unsigned char *px = bp;
+        #define IPX(x, y) (px + ((y) * W + (x)) * 4)
+        const unsigned char *ileft = IPX(W / 10, H / 2);
+        const unsigned char *imid = IPX(W / 2, H / 2);
+        const unsigned char *iright = IPX(W - W / 10, H / 2);
+        printf("indexed count=2: left R=%d A=%d | mid R=%d A=%d | right R=%d A=%d\n",
+               ileft[0], ileft[3], imid[0], imid[3], iright[0], iright[3]);
+        int ok = ileft[3] == 255 && ileft[0] > 80 && ileft[0] < 130 &&
+                 imid[0] > 80 && imid[0] < 130 && iright[0] > 80 && iright[0] < 130;
         printf("  -> %s\n", ok ? "OK" : "FAIL");
         if (!ok) failures++;
         vkUnmapMemory(dev, readback_mem);

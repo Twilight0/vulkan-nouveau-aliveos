@@ -1,0 +1,142 @@
+# NVK: implement device-generated multi-draw indirect count on
+# pre-Turing hardware.
+#
+# The DRAW_COUNT / DRAW_INDEXED_COUNT preprocess builders emitted
+# NVK_MME_DRAW_INDIRECT[_INDEXED] with the Turing macro ABI
+# (address, count, stride words; the MME then DMA-reads the draw
+# structs).  Pre-Turing MME has no DMA read: its indirect macro
+# expects (count, pad, then draw structs inline in the push
+# fifo), so on Maxwell the macro consumed the address words as a
+# huge count and trapped with TOO_FEW_PARAMS.  The
+# deviceGeneratedCommandsMultiDrawIndirectCount property was
+# therefore gated to TURING_A.
+#
+# On pre-Turing classes, expand the token in the preprocess
+# shader instead: loop over the draws (bounded by the count from
+# the token and a driver cap of 1024) and emit one
+# NVK_MME_DRAW[_INDEXED] call per draw, copying each draw struct
+# from the draw buffer (advanced by the runtime stride) into the
+# generated stream.  The unchanged pre-Turing macro ABI is used,
+# so only the preprocess stream differs; execute replay is
+# untouched.  Draws beyond the cap are dropped - the cap also
+# bounds the per-sequence preprocess stream size, which is
+# computed at layout creation time.
+#
+# Advertise deviceGeneratedCommandsMultiDrawIndirectCount from
+# MAXWELL_A.  No new driver logging.
+#
+--- a/src/nouveau/vulkan/nvk_cmd_indirect.c
++++ b/src/nouveau/vulkan/nvk_cmd_indirect.c
+@@ -664,9 +664,71 @@
+    nvk_nir_push_dw(b, p, first_instance);
+ }
+ 
++/* Pre-Turing DRAW_COUNT(_INDEXED) expansion cap.  The Turing MME
++ * loops read the count buffer and draw structs with DMA reads and
++ * emit one macro call per sequence, but pre-Turing MME has no DMA
++ * read: the macro consumes draw structs from the push fifo.  The
++ * preprocess shader therefore expands the token into one
++ * NVK_MME_DRAW[_INDEXED] call per draw (copying each struct from
++ * the draw buffer), bounded by this cap; draws beyond the cap are
++ * dropped.  The cap also bounds the per-sequence preprocess stream
++ * size, which is computed at layout creation time. */
++#define NVK_DGC_PRE_TURING_MAX_DRAW_COUNT 1024
++
++static void
++build_draw_count_pre_turing(nir_builder *b, struct nvk_nir_push *p,
++                            nir_def *token_addr, bool indexed)
++{
++   nir_def *addr_lo = load_global_dw(b, token_addr, 0);
++   nir_def *addr_hi = load_global_dw(b, token_addr, 1);
++   nir_def *stride  = load_global_dw(b, token_addr, 2);
++   nir_def *count   = load_global_dw(b, token_addr, 3);
++
++   nir_variable *draw_addr_var =
++      nir_local_variable_create(b->impl, glsl_uint64_t_type(), "dgc_draw_addr");
++   nir_store_var(b, draw_addr_var,
++                 nir_iadd(b, nir_u2u64(b, addr_lo),
++                          nir_imul_imm(b, nir_u2u64(b, addr_hi), 1ull << 32)),
++                 0x1);
++   nir_variable *i_var =
++      nir_local_variable_create(b->impl, glsl_uint_type(), "dgc_draw_idx");
++   nir_store_var(b, i_var, nir_imm_int(b, 0), 0x1);
++
++   nir_push_loop(b);
++   {
++      nir_def *i = nir_load_var(b, i_var);
++      nir_break_if(b, nir_uge(b, i, count));
++      nir_break_if(b, nir_uge_imm(b, i, NVK_DGC_PRE_TURING_MAX_DRAW_COUNT));
++
++      nir_def *draw_addr = nir_load_var(b, draw_addr_var);
++      if (!indexed) {
++         nvk_nir_P_1INC(b, p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW), 5);
++         nvk_nir_push_dw(b, p, i); /* draw_index */
++         for (uint32_t w = 0; w < 4; w++)
++            nvk_nir_push_dw(b, p, load_global_dw(b, draw_addr, w));
++      } else {
++         nvk_nir_P_1INC(b, p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED), 6);
++         nvk_nir_push_dw(b, p, i); /* draw_index */
++         for (uint32_t w = 0; w < 5; w++)
++            nvk_nir_push_dw(b, p, load_global_dw(b, draw_addr, w));
++      }
++
++      nir_iadd_to_var(b, draw_addr_var, nir_u2u64(b, stride));
++      nir_iadd_to_var_imm(b, i_var, 1);
++   }
++   nir_pop_loop(b, NULL);
++
++   p->max_dw_count += NVK_DGC_PRE_TURING_MAX_DRAW_COUNT * (indexed ? 7 : 6);
++}
++
+ static void
+-build_draw_count(nir_builder *b, struct nvk_nir_push *p, nir_def *token_addr)
++build_draw_count(nir_builder *b, struct nvk_nir_push *p, nir_def *token_addr,
++                 const struct nvk_physical_device *pdev)
+ {
++   if (pdev->info.cls_eng3d < TURING_A) {
++      build_draw_count_pre_turing(b, p, token_addr, false);
++      return;
++   }
+ 
+    nir_def *addr_lo = load_global_dw(b, token_addr, 0);
+    nir_def *addr_hi = load_global_dw(b, token_addr, 1);
+@@ -683,8 +745,13 @@
+ 
+ static void
+ build_draw_indexed_count(nir_builder *b, struct nvk_nir_push *p,
+-                         nir_def *token_addr)
++                         nir_def *token_addr,
++                         const struct nvk_physical_device *pdev)
+ {
++   if (pdev->info.cls_eng3d < TURING_A) {
++      build_draw_count_pre_turing(b, p, token_addr, true);
++      return;
++   }
+ 
+    nir_def *addr_lo = load_global_dw(b, token_addr, 0);
+    nir_def *addr_hi = load_global_dw(b, token_addr, 1);
+@@ -773,11 +840,11 @@
+          break;
+ 
+       case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_COUNT_EXT:
+-         build_draw_indexed_count(b, p, token_addr);
++         build_draw_indexed_count(b, p, token_addr, pdev);
+          break;
+ 
+       case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_COUNT_EXT:
+-         build_draw_count(b, p, token_addr);
++         build_draw_count(b, p, token_addr, pdev);
+          break;
+ 
+       case VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_MESH_TASKS_EXT:
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -1246,7 +1246,7 @@
+       .supportedIndirectCommandsShaderStagesPipelineBinding = supported_shader_stages,
+       .supportedIndirectCommandsShaderStagesShaderBinding = supported_shader_stages,
+       .deviceGeneratedCommandsTransformFeedback = true,
+-      .deviceGeneratedCommandsMultiDrawIndirectCount = info->cls_eng3d >= TURING_A,
++      .deviceGeneratedCommandsMultiDrawIndirectCount = info->cls_eng3d >= MAXWELL_A,
+ 
+       /* VK_EXT_extended_dynamic_state3 */
+       .dynamicPrimitiveTopologyUnrestricted = true,
