@@ -1,0 +1,328 @@
+# NVK: flatten small uniform-condition ifs in NIR.
+#
+# DXVK shaders contain many tiny branches on warp-uniform values
+# (material/feature selection from cbuf loads).  Kept as branches,
+# they cost branch delays, phi-edge copies, and confine NAK's
+# block-local schedulers to a few instructions at a time.  The blob
+# compiler flattens its monster-class fragment shader almost
+# entirely (measured: 1 branch, 2 register-register moves in ~1158
+# instructions; NVK emitted 92 branches and 207 phi-edge MOVs for
+# the same class of shader).
+#
+# This pass flattens nir_ifs whose condition is non-divergent
+# (nir_src_is_divergent after divergence analysis), whose bodies
+# are single blocks with at most 32 instructions total, with no
+# stores/atomics/discards/global or ssbo loads and no nested
+# control flow.  Texture loads are allowed: with a uniform
+# condition, speculating them keeps derivatives well-defined.
+# Merge phis become selects.  Inner ifs are flattened first so
+# outer ones can become single-block and qualify in the same run.
+#
+# Measured on a 332-shader captured game corpus (nak-replay,
+# hashes/rendering unchanged on synthetic tests): total static
+# cycles -5.8%, instructions -3.2%, no shader worse in cycles or
+# instruction count; the largest fragment shader goes from 1045
+# instrs/6128 cycles to 882/4610 at a GPR cost of 48 -> 56
+# (occupancy 40 -> 36 warps).  Note static counts cannot capture
+# dynamic execution of formerly-untaken sides; in-game validation
+# is required.
+#
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -154,6 +154,287 @@
+    return 1;
+ }
+ 
++/* Flatten small ifs with warp-uniform conditions into straight-line
++ * code.  DXVK-generated shaders contain many tiny uniform branches
++ * (material/feature selection on cbuf values); keeping them as
++ * branches costs branch delays, phi-edge copies, and prevents
++ * block-local schedulers in NAK from seeing across block boundaries.
++ * With a uniform condition there is no divergence to protect, and
++ * the (small) bodies can be executed unconditionally with merge
++ * phis lowered to selects.  Texture loads are allowed: with a
++ * uniform condition their derivatives stay well-defined when
++ * speculated.  Stores, atomics, discards, global/ssbo loads, and
++ * nested control flow are excluded. */
++#define NAK_FLATTEN_MAX_INSTRS 32
++
++static bool
++flatten_instr_ok(nir_instr *instr)
++{
++   switch (instr->type) {
++   case nir_instr_type_alu:
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++   case nir_instr_type_tex:
++      return true;
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_ubo:
++      case nir_intrinsic_load_constant:
++      case nir_intrinsic_load_input:
++         return true;
++      default:
++         return false;
++      }
++   }
++   default:
++      return false;
++   }
++}
++
++struct flatten_use_check {
++   nir_block *block;
++   nir_block *merge_block;
++   bool ok;
++};
++
++static bool
++flatten_use_check_cb(nir_def *def, void *state)
++{
++   struct flatten_use_check *chk = state;
++   nir_foreach_use_safe(use, def) {
++      nir_instr *user = nir_src_use_instr(use);
++      nir_block *user_block = user->block;
++      if (user_block == chk->block)
++         continue;
++      /* Uses by merge phis are fine: they become selects. */
++      if (user_block == chk->merge_block &&
++          user->type == nir_instr_type_phi)
++         continue;
++      chk->ok = false;
++      return false;
++   }
++   return true;
++}
++
++static bool
++flatten_def_uses_ok(nir_block *block, nir_block *merge_block)
++{
++   struct flatten_use_check chk = {
++      .block = block,
++      .merge_block = merge_block,
++      .ok = true,
++   };
++   nir_foreach_instr(instr, block)
++      nir_foreach_def(instr, flatten_use_check_cb, &chk);
++   return chk.ok;
++}
++
++static nir_block *
++flatten_single_block(struct exec_list *cf_list)
++{
++   if (exec_list_length(cf_list) != 1)
++      return NULL;
++   nir_cf_node *node = exec_node_data_head(nir_cf_node, cf_list, node);
++   if (node->type != nir_cf_node_block)
++      return NULL;
++   return nir_cf_node_as_block(node);
++}
++
++static unsigned
++flatten_block_instr_count(nir_block *block)
++{
++   unsigned count = 0;
++   nir_foreach_instr(instr, block) {
++      if (instr->type == nir_instr_type_jump)
++         continue;
++      count++;
++   }
++   return count;
++}
++
++static bool
++flatten_try_if(nir_if *nif)
++{
++
++   if (nif->condition.ssa == NULL ||
++       nif->condition.ssa->num_components != 1)
++      return false;
++
++   /* Only flatten warp-uniform conditions: no divergence to protect,
++    * and speculated texture derivatives stay well-defined. */
++   if (nir_src_is_divergent(&nif->condition))
++      return false;
++
++   nir_cf_node *next_node = nir_cf_node_next(&nif->cf_node);
++   if (next_node == NULL || next_node->type != nir_cf_node_block)
++      return false;
++   nir_block *merge_block = nir_cf_node_as_block(next_node);
++
++   nir_block *then_block = flatten_single_block(&nif->then_list);
++   nir_block *else_block = flatten_single_block(&nif->else_list);
++   if (then_block == NULL || else_block == NULL)
++      return false;
++
++   /* Each branch body must have exactly one predecessor (the block
++    * containing the if) and the merge block exactly two (our two
++    * branch bodies). */
++   unsigned then_preds = 0, else_preds = 0, merge_preds = 0;
++   nir_foreach_pred(pred, then_block) { then_preds++; }
++   nir_foreach_pred(pred, else_block) { else_preds++; }
++   bool merge_has_then = false, merge_has_else = false;
++   nir_foreach_pred(pred, merge_block) {
++      merge_preds++;
++      if (pred == then_block) merge_has_then = true;
++      if (pred == else_block) merge_has_else = true;
++   }
++   if (then_preds != 1 || else_preds != 1 || merge_preds != 2 ||
++       !merge_has_then || !merge_has_else)
++      return false;
++
++   /* No phis inside branch bodies. */
++   nir_block *bodies[2] = { then_block, else_block };
++   for (unsigned i = 0; i < 2; i++) {
++      nir_foreach_instr(instr, bodies[i]) {
++         if (instr->type == nir_instr_type_phi)
++            return false;
++      }
++   }
++
++   if (flatten_block_instr_count(then_block) +
++       flatten_block_instr_count(else_block) > NAK_FLATTEN_MAX_INSTRS)
++      return false;
++
++   for (unsigned i = 0; i < 2; i++) {
++      nir_foreach_instr(instr, bodies[i]) {
++         if (instr->type == nir_instr_type_jump)
++            continue;
++         if (!flatten_instr_ok(instr))
++            return false;
++      }
++      if (!flatten_def_uses_ok(bodies[i], merge_block))
++         return false;
++   }
++
++   /* Every merge phi must have exactly one src from each body, and
++    * both srcs must be SSA defs (bail on constant/undef srcs). */
++   nir_foreach_phi(phi, merge_block) {
++      nir_def *then_def = NULL, *else_def = NULL;
++      nir_foreach_phi_src(src, phi) {
++         if (src->pred == then_block) {
++            if (then_def != NULL)
++               return false;
++            then_def = src->src.ssa;
++         } else if (src->pred == else_block) {
++            if (else_def != NULL)
++               return false;
++            else_def = src->src.ssa;
++         } else {
++            return false;
++         }
++      }
++      if (then_def == NULL || else_def == NULL ||
++          then_def->bit_size != phi->def.bit_size ||
++          else_def->bit_size != phi->def.bit_size ||
++          then_def->num_components != phi->def.num_components ||
++          else_def->num_components != phi->def.num_components)
++         return false;
++   }
++
++   /* Drop terminators; bodies become straight-line fallthrough. */
++   for (unsigned i = 0; i < 2; i++) {
++      if (nir_block_ends_in_jump(bodies[i])) {
++         nir_instr *jump = nir_block_last_instr(bodies[i]);
++         exec_node_remove(&jump->node);
++      }
++   }
++
++   /* Move else body instructions to the end of the then block. */
++   nir_foreach_instr_safe(instr, else_block) {
++      exec_node_remove(&instr->node);
++      exec_list_push_tail(&then_block->instr_list, &instr->node);
++   }
++
++   /* Rewrite merge phis to selects at the end of the merged block. */
++   nir_def *cond = nif->condition.ssa;
++   nir_foreach_phi_safe(phi, merge_block) {
++      nir_def *then_def = NULL, *else_def = NULL;
++      nir_foreach_phi_src(src, phi) {
++         if (src->pred == then_block)
++            then_def = src->src.ssa;
++         else
++            else_def = src->src.ssa;
++      }
++
++      nir_builder b = nir_builder_at(nir_after_block(then_block));
++      nir_def *sel;
++      if (phi->def.num_components == 1) {
++         sel = nir_bcsel(&b, cond, then_def, else_def);
++      } else {
++         nir_def *comps[4];
++         for (unsigned c = 0; c < phi->def.num_components; c++) {
++            comps[c] = nir_bcsel(&b, cond,
++                                  nir_channel(&b, then_def, c),
++                                  nir_channel(&b, else_def, c));
++         }
++         sel = nir_vec(&b, comps, phi->def.num_components);
++      }
++      nir_def_rewrite_uses(&phi->def, sel);
++      nir_instr_remove(&phi->instr);
++   }
++
++   /* Splice the merged block into the parent list and delete the if
++    * (the now-empty else block goes with it). */
++   nir_cf_list tmp;
++   nir_cf_extract(&tmp, nir_before_cf_list(&nif->then_list),
++                  nir_after_cf_list(&nif->then_list));
++   nir_cf_reinsert(&tmp, nir_before_cf_node(&nif->cf_node));
++   nir_cf_node_remove(&nif->cf_node);
++
++   return true;
++}
++
++static bool
++flatten_cf_list(struct exec_list *cf_list)
++{
++   bool progress = false;
++   foreach_list_typed_safe(nir_cf_node, node, node, cf_list) {
++      switch (node->type) {
++      case nir_cf_node_block:
++         continue;
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         /* Flatten inner ifs first. */
++         progress |= flatten_cf_list(&nif->then_list);
++         progress |= flatten_cf_list(&nif->else_list);
++         progress |= flatten_try_if(nif);
++         break;
++      }
++      case nir_cf_node_loop: {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++         progress |= flatten_cf_list(&loop->body);
++         break;
++      }
++      }
++   }
++   return progress;
++}
++
++static bool
++nak_flatten_uniform_ifs(nir_shader *shader)
++{
++   bool progress = false;
++
++   nir_divergence_analysis(shader);
++   nir_foreach_function_impl(impl, shader) {
++      progress |= flatten_cf_list(&impl->body);
++   }
++   if (progress)
++      nir_metadata_invalidate(shader);
++
++   return progress;
++}
++
+ void
+ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+ {
+@@ -232,6 +513,8 @@
+       }
+       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_if,
+                               nir_opt_if_optimize_phi_true_false);
++      if (nak_flatten_uniform_ifs(nir))
++         progress = true;
+       LOOP_OPT(nir, nir_opt_phi_to_bool);
+       if (nir->options->max_unroll_iterations != 0) {
+          LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_loop_unroll);
