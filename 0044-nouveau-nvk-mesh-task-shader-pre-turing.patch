@@ -128,7 +128,7 @@
        } else if (f->deref_type == nir_deref_type_struct) {
           addr = nir_iadd_imm(b, addr,
                               emu_struct_field_offset_B(cur_type,
-@@ -2640,6 +2658,487 @@
+@@ -2640,6 +2658,595 @@
     return nir_vec3(b, x, y, z);
  }
  
@@ -613,10 +613,118 @@
 +   }
 +}
 +
++/* Shared-capture analysis state (clone-side, computed before
++ * the rewrite when shared variables and barriers exist). */
++struct emu_shared_var {
++   nir_variable *var;
++   unsigned offset_B;
++   /* Shared-capture (two-pass) fields, valid when
++    * shared_capture is enabled. */
++   unsigned cap_off;
++   unsigned writer_off;
++   unsigned stride_B;
++   nir_variable *own_flag_var;
++};
++struct emu_shared_phase_site {
++   nir_instr *instr;
++   unsigned phase;
++};
++
++static bool
++emu_shared_phase_walk(struct exec_list *list, unsigned depth,
++                      unsigned *phase, bool *cf_barrier,
++                      struct emu_shared_var *svars, unsigned svar_count,
++                      struct emu_shared_phase_site *sites,
++                      unsigned *site_count, unsigned site_cap,
++                      bool *has_atomic, bool *has_partial_store,
++                      bool *has_late_load)
++{
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      switch (node->type) {
++      case nir_cf_node_block:
++         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            const char *name = nir_intrinsic_infos[intr->intrinsic].name;
++            if (!strcmp(name, "barrier")) {
++               if (depth > 0)
++                  *cf_barrier = true;
++               (*phase)++;
++               continue;
++            }
++            if (intr->intrinsic != nir_intrinsic_load_deref &&
++                intr->intrinsic != nir_intrinsic_store_deref &&
++                intr->intrinsic != nir_intrinsic_deref_atomic &&
++                intr->intrinsic != nir_intrinsic_deref_atomic_swap)
++               continue;
++            nir_variable *var =
++               nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
++            bool is_shared = false;
++            for (unsigned i = 0; i < svar_count; i++)
++               is_shared |= svars[i].var == var;
++            if (!is_shared)
++               continue;
++            if (intr->intrinsic == nir_intrinsic_deref_atomic ||
++                intr->intrinsic == nir_intrinsic_deref_atomic_swap)
++               *has_atomic = true;
++            if (intr->intrinsic == nir_intrinsic_store_deref) {
++               nir_def *value = intr->src[1].ssa;
++               if (nir_intrinsic_write_mask(intr) !=
++                   BITFIELD_MASK(value->num_components))
++                  *has_partial_store = true;
++            }
++            if (intr->intrinsic == nir_intrinsic_load_deref && *phase > 0)
++               *has_late_load = true;
++            if (*site_count < site_cap) {
++               sites[*site_count].instr = instr;
++               sites[*site_count].phase = *phase;
++               (*site_count)++;
++            }
++         }
++         break;
++      case nir_cf_node_if:
++         if (!emu_shared_phase_walk(&nir_cf_node_as_if(node)->then_list,
++                                     depth + 1, phase, cf_barrier, svars,
++                                     svar_count, sites, site_count, site_cap,
++                                     has_atomic, has_partial_store,
++                                     has_late_load) ||
++             !emu_shared_phase_walk(&nir_cf_node_as_if(node)->else_list,
++                                     depth + 1, phase, cf_barrier, svars,
++                                     svar_count, sites, site_count, site_cap,
++                                     has_atomic, has_partial_store,
++                                     has_late_load))
++            return false;
++         break;
++      case nir_cf_node_loop:
++         if (!emu_shared_phase_walk(&nir_cf_node_as_loop(node)->body,
++                                     depth + 1, phase, cf_barrier, svars,
++                                     svar_count, sites, site_count, site_cap,
++                                     has_atomic, has_partial_store,
++                                     has_late_load))
++            return false;
++         break;
++      default:
++         break;
++      }
++   }
++   return true;
++}
++
++static unsigned
++emu_shared_phase_of(struct emu_shared_phase_site *sites, unsigned count,
++                    nir_instr *instr)
++{
++   for (unsigned i = 0; i < count; i++)
++      if (sites[i].instr == instr)
++         return sites[i].phase;
++   return 0;
++}
++
  static VkResult
  vk_graphics_pipeline_emulate_mesh_with_gs(
     struct vk_device *device,
-@@ -2651,9 +3150,10 @@
+@@ -2651,9 +3258,10 @@
        return VK_SUCCESS;
  
     int mesh_idx = -1;
@@ -628,7 +736,7 @@
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
     }
-@@ -2704,24 +3204,244 @@
+@@ -2704,26 +3312,246 @@
         nir_instr_type_phi)
        return VK_SUCCESS;
  
@@ -761,8 +869,8 @@
 +                   aop == nir_atomic_op_fmin || aop == nir_atomic_op_fmax)
 +                  return VK_SUCCESS;
 +            }
-          }
-       }
++         }
++      }
 +      {
 +         unsigned ninstr = 0;
 +         nir_foreach_block(block, mesh_impl)
@@ -814,14 +922,14 @@
 +                     bad = true;
 +               }
 +            }
-+         }
+          }
 +         ralloc_free(taint.defs);
 +         ralloc_free(taint.vars);
 +         if (bad)
 +            return VK_SUCCESS;
-+      }
-+   }
-+
+       }
+    }
+ 
 +   /* Task payload layout (name -> offset), computed from the task
 +    * stage's NIR so the mesh side can redirect payload accesses
 +    * to the same scratch slots the emulated task-as-compute
@@ -880,10 +988,12 @@
 +       task_payload_stride > EMU_SCRATCH_PAYLOAD_CAP_B) {
 +      ralloc_free(mesh_nir);
 +      return VK_SUCCESS;
-    }
- 
++   }
++
     nir_shader *nir = nir_shader_clone(NULL, mesh_nir);
-@@ -2755,9 +3475,10 @@
+    if (nir == NULL)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -2755,9 +3583,10 @@
        pair->per_primitive = var->data.per_primitive;
        pair->is_indices =
           var->data.location == VARYING_SLOT_PRIMITIVE_INDICES;
@@ -896,7 +1006,7 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2802,18 +3523,123 @@
+@@ -2802,18 +3631,183 @@
        }
        pair_count++;
     }
@@ -936,10 +1046,7 @@
  
 +   /* Assign each user shared variable a staging slot after the
 +    * mesh output slots, within the same staging budget. */
-+   struct emu_shared_var {
-+      nir_variable *var;
-+      unsigned offset_B;
-+   } shared_vars[64];
++   struct emu_shared_var shared_vars[64];
 +   unsigned shared_count = 0;
 +   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
 +      if (shared_count >= ARRAY_SIZE(shared_vars)) {
@@ -1005,6 +1112,69 @@
 +      launch_idx = nir_load_mesh_draw_slot(&pb);
 +   }
 +
++   /* Shared-capture analysis: when barriers are top-level and
++    * loads read previous-phase shared values, run two passes
++    * capturing per-phase shared stores so consumers in the
++    * serial loop see producer writes from later lanes. */
++   bool shared_capture = false;
++   struct emu_shared_phase_site *phase_sites = NULL;
++   unsigned phase_site_count = 0;
++   nir_variable *flag_last_tid_var = NULL;
++   if (shared_count > 0) {
++      unsigned ninstr_all = 0;
++      nir_foreach_block(blk2, impl)
++         nir_foreach_instr(instr2, blk2)
++            ninstr_all++;
++      phase_sites = ralloc_array(NULL, struct emu_shared_phase_site,
++                                 ninstr_all + 1);
++      unsigned phase = 0;
++      bool cf_barrier = false, has_atomic = false;
++      bool has_partial_store = false, has_late_load = false;
++      emu_shared_phase_walk(&impl->body, 0, &phase, &cf_barrier, shared_vars,
++                            shared_count, phase_sites, &phase_site_count,
++                            ninstr_all + 1, &has_atomic,
++                            &has_partial_store, &has_late_load);
++      const unsigned phases = phase + 1;
++      if (!cf_barrier && has_late_load && !has_atomic &&
++          !has_partial_store && phases >= 2) {
++         unsigned total_B = scratch_total_B;
++         bool fits = true;
++         for (unsigned i = 0; i < shared_count && fits; i++) {
++            shared_vars[i].stride_B =
++               align(MAX2(emu_type_size_B(shared_vars[i].var->type), 4), 4);
++            shared_vars[i].cap_off =
++               (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) + total_B;
++            total_B += align(phases * total_threads *
++                                shared_vars[i].stride_B, 16);
++            shared_vars[i].writer_off =
++               (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) + total_B;
++            total_B += align(phases * 4, 16);
++            fits = total_B <= (have_task_stage ? 12 * 1024 : 32 * 1024);
++         }
++         if (fits) {
++            shared_capture = true;
++            scratch_total_B = total_B;
++            flag_last_tid_var = nir_local_variable_create(
++               impl, glsl_uint_type(), "emu_flag_tid");
++            /* Reset sentinel differs from any tid: initialize at
++             * the first access via the tid variable's own
++             * storage (zeroed by DCE/RA only if stored; force a
++             * store of UINT_MAX in the prologue below). */
++            for (unsigned i = 0; i < shared_count; i++) {
++               shared_vars[i].own_flag_var = nir_local_variable_create(
++                  impl, glsl_uint_type(), "emu_own_flag");
++            }
++         }
++      }
++      if (!shared_capture) {
++         ralloc_free(phase_sites);
++         phase_sites = NULL;
++         phase_site_count = 0;
++      }
++   }
++   if (shared_capture)
++      capture_needed = true;
++
 +   /* Loop-variant capture analysis: blocks/defs inside loops.
 +    * Sites in loops with loop-variant sources use
 +    * iteration-indexed capture arrays (trip-capped, overflow
@@ -1020,7 +1190,7 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2827,6 +3653,461 @@
+@@ -2827,6 +3821,461 @@
              nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
  
              switch (intr->intrinsic) {
@@ -1482,7 +1652,7 @@
              case nir_intrinsic_load_local_invocation_id:
                 nir_def_replace(&intr->def,
                                 emu_local_id_vec(&b, nir_load_var(&b, tid_var),
-@@ -2836,6 +4117,14 @@
+@@ -2836,6 +4285,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -1497,7 +1667,7 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +4181,75 @@
+@@ -2892,10 +4349,166 @@
                       break;
                    }
                 }
@@ -1527,6 +1697,19 @@
 +                     ralloc_free(nir);
 +                     return VK_SUCCESS;
 +                  }
++                  if (shared_capture) {
++                     /* Reset per-lane own-write flags once per
++                      * serial thread at its first shared access. */
++                     nir_push_if(&b, nir_ine(
++                        &b, nir_load_var(&b, tid_var),
++                        nir_load_var(&b, flag_last_tid_var)));
++                     for (unsigned i = 0; i < shared_count; i++)
++                        nir_store_var(&b, shared_vars[i].own_flag_var,
++                                      nir_imm_int(&b, 0), 0x1);
++                     nir_store_var(&b, flag_last_tid_var,
++                                   nir_load_var(&b, tid_var), 0x1);
++                     nir_pop_if(&b, NULL);
++                  }
 +                  if (is_store) {
 +                     unsigned mask = nir_intrinsic_write_mask(intr);
 +                     nir_def *value = intr->src[1].ssa;
@@ -1546,19 +1729,97 @@
 +                        value = ncomp == 1 ? comps[0] :
 +                                 nir_vec(&b, comps, ncomp);
 +                     }
-+                     if (capture_needed) {
++                     if (shared_capture) {
++                        unsigned phase = emu_shared_phase_of(
++                           phase_sites, phase_site_count, &intr->instr);
++                        nir_def *tid = nir_load_var(&b, tid_var);
++                        nir_def *is_capture = nir_ine_imm(
++                           &b, nir_load_var(&b, capture_var), 0);
++                        nir_def *elem_off = nir_isub(&b, addr,
++                           nir_iadd_imm(&b,
++                                        nir_load_mesh_scratch_address(&b),
++                                        svar->offset_B));
++                        nir_def *cap_off = nir_iadd(&b,
++                           nir_imm_int64(&b, (int64_t)phase *
++                                             total_threads *
++                                             svar->stride_B),
++                           nir_imul_imm(&b, nir_u2u64(&b, tid),
++                                        svar->stride_B));
++                        cap_off = nir_iadd(&b, cap_off, elem_off);
++                        nir_push_if(&b, is_capture);
++                        nir_store_global(&b, value,
++                           nir_iadd(&b,
++                              nir_iadd_imm(&b,
++                                           nir_load_mesh_scratch_address(&b),
++                                           svar->cap_off),
++                              cap_off),
++                           .align_mul = 16);
++                        nir_store_global(&b, tid,
++                           nir_iadd_imm(&b,
++                                        nir_load_mesh_scratch_address(&b),
++                                        svar->writer_off + phase * 4),
++                           .align_mul = 16);
++                        nir_pop_if(&b, NULL);
 +                        nir_push_if(&b, nir_ieq_imm(
 +                           &b, nir_load_var(&b, capture_var), 0));
-+                     }
-+                     nir_store_global(&b, value, addr, .align_mul = 16);
-+                     if (capture_needed)
++                        nir_store_global(&b, value, addr, .align_mul = 16);
++                        nir_store_var(&b, svar->own_flag_var,
++                                      nir_imm_int(&b, 1), 0x1);
 +                        nir_pop_if(&b, NULL);
++                     } else {
++                        if (capture_needed) {
++                           nir_push_if(&b, nir_ieq_imm(
++                              &b, nir_load_var(&b, capture_var), 0));
++                        }
++                        nir_store_global(&b, value, addr, .align_mul = 16);
++                        if (capture_needed)
++                           nir_pop_if(&b, NULL);
++                     }
 +                     nir_instr_remove(&intr->instr);
 +                  } else {
 +                     nir_def *val = nir_load_global(
 +                        &b, glsl_get_vector_elements(t),
 +                        glsl_base_type_get_bit_size(glsl_get_base_type(t)),
 +                        addr, .align_mul = 16);
++                     if (shared_capture) {
++                        unsigned phase = emu_shared_phase_of(
++                           phase_sites, phase_site_count, &intr->instr);
++                        if (phase > 0) {
++                           nir_def *elem_off = nir_isub(&b, addr,
++                              nir_iadd_imm(&b,
++                                           nir_load_mesh_scratch_address(&b),
++                                           svar->offset_B));
++                           nir_def *writer = nir_load_global(&b, 1, 32,
++                              nir_iadd_imm(&b,
++                                           nir_load_mesh_scratch_address(&b),
++                                           svar->writer_off +
++                                           (phase - 1) * 4),
++                              .align_mul = 16);
++                           nir_def *cap_off = nir_iadd(&b,
++                              nir_imm_int64(&b, (int64_t)(phase - 1) *
++                                                total_threads *
++                                                svar->stride_B),
++                              nir_imul_imm(&b, nir_u2u64(&b, writer),
++                                           svar->stride_B));
++                           cap_off = nir_iadd(&b, cap_off, elem_off);
++                           nir_def *cap_val = nir_load_global(
++                              &b, glsl_get_vector_elements(t),
++                              glsl_base_type_get_bit_size(
++                                 glsl_get_base_type(t)),
++                              nir_iadd(&b,
++                                 nir_iadd_imm(&b,
++                                              nir_load_mesh_scratch_address(&b),
++                                              svar->cap_off),
++                                 cap_off),
++                              .align_mul = 16);
++                           val = nir_bcsel(&b,
++                              nir_ine_imm(&b,
++                                          nir_load_var(&b,
++                                                       svar->own_flag_var),
++                                          0),
++                              val, cap_val);
++                        }
++                     }
 +                     nir_def_replace(&intr->def, val);
 +                  }
 +                  break;
@@ -1577,7 +1838,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2909,7 +4263,13 @@
+@@ -2909,7 +4522,13 @@
                       ralloc_free(nir);
                       return VK_SUCCESS;
                    }
@@ -1591,7 +1852,7 @@
                    nir_instr_remove(&intr->instr);
                 } else {
                    const struct glsl_type *t = orig->type;
-@@ -2921,6 +4281,60 @@
+@@ -2921,12 +4540,73 @@
                 }
                 break;
              }
@@ -1652,17 +1913,31 @@
              case nir_intrinsic_set_vertex_and_primitive_count:
                 nir_store_var(&b, vert_count_var, intr->src[0].ssa, 0x1);
                 nir_store_var(&b, prim_count_var, intr->src[1].ssa, 0x1);
-@@ -2936,6 +4350,9 @@
+                nir_instr_remove(&intr->instr);
+                break;
+             case nir_intrinsic_barrier:
++               if (shared_capture) {
++                  /* New barrier phase: own-write flags reset so
++                   * later loads read previous-phase captures. */
++                  for (unsigned i = 0; i < shared_count; i++)
++                     nir_store_var(&b, shared_vars[i].own_flag_var,
++                                   nir_imm_int(&b, 0), 0x1);
++               }
+                nir_instr_remove(&intr->instr);
+                break;
+             default:
+@@ -2936,6 +4616,10 @@
        }
     }
  
 +   ralloc_free(loop_blocks);
 +   ralloc_free(loop_defs);
++   ralloc_free(phase_sites);
 +
     /* Wrap the body in the per-thread loop: extract the original
      * body, emit loop head, reinsert the body inside the loop. */
     nir_builder b = nir_builder_create(impl);
-@@ -2944,9 +4361,34 @@
+@@ -2944,9 +4628,40 @@
     nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
                                          nir_after_impl(impl));
     b.cursor = junction;
@@ -1671,6 +1946,12 @@
 +    * computes).  Counts and elect flags reset each pass so
 +    * only the final pass's state reaches the emit phase. */
 +   nir_store_var(&b, pass_var, nir_imm_int(&b, 0), 0x1);
++   if (shared_capture) {
++      nir_store_var(&b, flag_last_tid_var, nir_imm_int(&b, -1), 0x1);
++      for (unsigned i = 0; i < shared_count; i++)
++         nir_store_var(&b, shared_vars[i].own_flag_var,
++                       nir_imm_int(&b, 0), 0x1);
++   }
 +   if (overflow_off != UINT_MAX) {
 +      nir_store_global(&b, nir_imm_int(&b, 0),
 +                       nir_iadd_imm(&b, nir_load_mesh_scratch_address(&b),
@@ -1697,7 +1978,7 @@
     nir_loop *loop = nir_push_loop(&b);
     nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
                                  total_threads));
-@@ -2954,8 +4396,20 @@
+@@ -2954,8 +4669,20 @@
     nir_store_var(&b, tid_var,
                   nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
     nir_pop_loop(&b, loop);
@@ -1720,7 +2001,7 @@
     {
        nir_def *vc = nir_umin_imm(&b, nir_load_var(&b, vert_count_var),
                                   max_verts_out);
-@@ -3045,6 +4499,8 @@
+@@ -3045,6 +4772,8 @@
                      0x1);
        nir_pop_loop(&b, loop2);
     }
@@ -1729,7 +2010,7 @@
  
     /* The original mesh output variables are now dead (all accesses
      * redirected to scratch); DCE their remaining deref chains and
-@@ -3052,6 +4508,11 @@
+@@ -3052,6 +4781,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -1741,7 +2022,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +4529,8 @@
+@@ -3068,7 +4802,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -1751,7 +2032,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +4657,302 @@
+@@ -3195,6 +4930,302 @@
        }
     }
  
