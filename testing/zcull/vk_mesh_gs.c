@@ -16,6 +16,7 @@
 #include "vk-mesh-fs-spv.h"
 #include "vk_taskmesh_mesh-spv.h"
 #include "vk_taskmesh_task-spv.h"
+#include "vk_taskdesc_task-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -316,6 +317,127 @@ int main(void)
         }
     }
 
+    /* SSBO-fed task pipeline: the task shader reads payload=42
+     * from a storage buffer through a TASK-stage descriptor set;
+     * proves the emulated dispatch resolves descriptor cbufs
+     * against the mirrored graphics descriptor state. */
+    VkPipeline pipe3;
+    VkPipelineLayout playout2;
+    VkDescriptorSet desc_set;
+    {
+        VkBuffer ssbo;
+        VkDescriptorSetLayout dslayout;
+        VkBufferCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = 4, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        CHECK(vkCreateBuffer(dev, &ci, NULL, &ssbo));
+        VkMemoryRequirements mr;
+        vkGetBufferMemoryRequirements(dev, ssbo, &mr);
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mr.size,
+            .memoryTypeIndex = find_memtype(pd, mr.memoryTypeBits,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        };
+        VkDeviceMemory mem;
+        CHECK(vkAllocateMemory(dev, &mai, NULL, &mem));
+        CHECK(vkBindBufferMemory(dev, ssbo, mem, 0));
+        void *map;
+        CHECK(vkMapMemory(dev, mem, 0, 4, 0, &map));
+        *(uint32_t *)map = 42;
+        VkMappedMemoryRange range = {
+            .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = mem, .offset = 0, .size = 4,
+        };
+        vkFlushMappedMemoryRanges(dev, 1, &range);
+        vkUnmapMemory(dev, mem);
+
+        VkDescriptorSetLayoutBinding db = {
+            .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_TASK_BIT_EXT,
+        };
+        VkDescriptorSetLayoutCreateInfo dci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 1, .pBindings = &db,
+        };
+        CHECK(vkCreateDescriptorSetLayout(dev, &dci, NULL, &dslayout));
+        VkPipelineLayoutCreateInfo lci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1, .pSetLayouts = &dslayout,
+        };
+        CHECK(vkCreatePipelineLayout(dev, &lci, NULL, &playout2));
+
+        VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 };
+        VkDescriptorPoolCreateInfo dpci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps,
+        };
+        VkDescriptorPool pool;
+        CHECK(vkCreateDescriptorPool(dev, &dpci, NULL, &pool));
+        VkDescriptorSetAllocateInfo dsai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = pool, .descriptorSetCount = 1,
+            .pSetLayouts = &dslayout,
+        };
+        CHECK(vkAllocateDescriptorSets(dev, &dsai, &desc_set));
+        VkDescriptorBufferInfo dbi = { .buffer = ssbo, .offset = 0, .range = 4 };
+        VkWriteDescriptorSet wds = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = desc_set, .dstBinding = 0, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &dbi,
+        };
+        vkUpdateDescriptorSets(dev, 1, &wds, 0, NULL);
+
+        VkShaderModule task_mod = make_mod(dev, vk_taskdesc_task_spv, vk_taskdesc_task_spv_len);
+        VkShaderModule mesh2_mod = make_mod(dev, vk_taskmesh_mesh_spv, vk_taskmesh_mesh_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh2_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        VkViewport vp = { 0, 0, W, H, 0, 1 };
+        VkRect2D sc = { { 0, 0 }, { W, H } };
+        VkPipelineViewportStateCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1, .pViewports = &vp,
+            .scissorCount = 1, .pScissors = &sc,
+        };
+        VkPipelineRasterizationStateCreateInfo rci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL,
+            .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+            .lineWidth = 1.0f,
+        };
+        VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+        VkPipelineColorBlendStateCreateInfo bci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &cba,
+        };
+        VkGraphicsPipelineCreateInfo ci2 = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = 3, .pStages = stages,
+            .pViewportState = &vci, .pRasterizationState = &rci,
+            .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo) {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+            .pColorBlendState = &bci, .layout = playout2, .renderPass = rp,
+        };
+        VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci2, NULL, &pipe3);
+        if (r != VK_SUCCESS) {
+            printf("ssbo task+mesh pipeline create failed: %d\n", r);
+            return 1;
+        }
+    }
+
     /* Indirect mesh command buffers: two {x,y,z} commands and a
      * count buffer. */
     VkBuffer indirect_buf, count_buf;
@@ -376,6 +498,7 @@ int main(void)
         { "indirectCount count=1", 2, 1 },
         { "task 1x1x1", 3, 1 },
         { "task 2x1x1", 3, 2 },
+        { "task ssbo 1x1x1", 4, 1 },
     };
     int failures = 0;
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
@@ -399,7 +522,11 @@ int main(void)
             .clearValueCount = 1, .pClearValues = &clear,
         };
         vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        if (cases[tc].kind >= 4)
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 4 ? pipe3 :
                           cases[tc].kind >= 3 ? pipe2 : pipe);
         if (cases[tc].kind == 0) {
             draw_mesh(cmd, 1, 1, 1);
