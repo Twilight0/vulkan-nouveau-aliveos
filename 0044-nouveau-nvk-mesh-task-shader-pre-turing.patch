@@ -128,7 +128,7 @@
        } else if (f->deref_type == nir_deref_type_struct) {
           addr = nir_iadd_imm(b, addr,
                               emu_struct_field_offset_B(cur_type,
-@@ -2640,6 +2658,467 @@
+@@ -2640,6 +2658,487 @@
     return nir_vec3(b, x, y, z);
  }
  
@@ -520,56 +520,76 @@
 + * derived from any subgroup result (whose capture-pass value
 + * is an identity placeholder).  Loop trip counts are already
 + * guaranteed pass-independent by the tainted-condition check. */
-+static bool
-+emu_capture_loop_bad(nir_function_impl *impl, struct emu_taint *taint)
++static void
++emu_collect_loop_sets(nir_function_impl *impl, nir_block ***blocks_out,
++                      unsigned *block_count_out, nir_def ***defs_out,
++                      unsigned *def_count_out)
 +{
 +   unsigned ninstr = 0;
 +   nir_foreach_block(block, impl)
 +      nir_foreach_instr(instr, block)
 +         ninstr++;
 +
-+   nir_block **loop_blocks = ralloc_array(NULL, nir_block *, ninstr + 1);
-+   unsigned loop_block_count = 0;
-+   emu_collect_loop_blocks(&impl->body, false, loop_blocks,
-+                           &loop_block_count, ninstr + 1);
-+   if (loop_block_count == 0) {
-+      ralloc_free(loop_blocks);
-+      return false;
-+   }
++   nir_block **blocks = ralloc_array(NULL, nir_block *, ninstr + 1);
++   unsigned block_count = 0;
++   emu_collect_loop_blocks(&impl->body, false, blocks, &block_count,
++                           ninstr + 1);
 +
-+   nir_def **loop_defs = ralloc_array(NULL, nir_def *, ninstr + 1);
-+   unsigned loop_def_count = 0;
-+   for (unsigned i = 0; i < loop_block_count; i++) {
-+      nir_foreach_instr(instr, loop_blocks[i]) {
++   nir_def **defs = ralloc_array(NULL, nir_def *, ninstr + 1);
++   unsigned def_count = 0;
++   for (unsigned i = 0; i < block_count; i++) {
++      nir_foreach_instr(instr, blocks[i]) {
 +         nir_def *def = emu_instr_def(instr);
 +         if (def == NULL)
 +            continue;
 +         bool seen = false;
-+         for (unsigned j = 0; j < loop_def_count; j++)
-+            seen |= loop_defs[j] == def;
-+         if (!seen && loop_def_count < ninstr + 1)
-+            loop_defs[loop_def_count++] = def;
++         for (unsigned j = 0; j < def_count; j++)
++            seen |= defs[j] == def;
++         if (!seen && def_count < ninstr + 1)
++            defs[def_count++] = def;
 +      }
 +   }
++   *blocks_out = blocks;
++   *block_count_out = block_count;
++   *defs_out = defs;
++   *def_count_out = def_count;
++}
 +
-+   bool bad = false;
-+   for (unsigned i = 0; i < loop_block_count && !bad; i++) {
-+      nir_foreach_instr(instr, loop_blocks[i]) {
-+         if (instr->type != nir_instr_type_intrinsic)
-+            continue;
-+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-+         if (!emu_is_capture_op(nir_intrinsic_infos[intr->intrinsic].name))
-+            continue;
-+         nir_def *src = intr->src[0].ssa;
-+         if (emu_taint_has_def(taint, src))
-+            bad = true;
-+         for (unsigned j = 0; j < loop_def_count && !bad; j++)
-+            bad |= loop_defs[j] == src;
-+      }
-+   }
-+   ralloc_free(loop_blocks);
-+   ralloc_free(loop_defs);
-+   return bad;
++static bool
++emu_ptr_in_list(void *ptr, void **list, unsigned count)
++{
++   for (unsigned i = 0; i < count; i++)
++      if (list[i] == ptr)
++         return true;
++   return false;
++}
++
++/* Per-site iteration counter for loop-variant capture sites:
++ * resets when the serial tid changes, increments once per site
++ * execution, marks the shared overflow slot past the trip cap.
++ * Returns the clamped iteration index. */
++static nir_def *
++emu_loop_iter_index(nir_builder *b, nir_function_impl *impl,
++                    nir_variable *tid_var, nir_def *tid,
++                    unsigned trip, unsigned overflow_off)
++{
++   nir_variable *cnt_var = nir_local_variable_create(
++      impl, glsl_uint_type(), "emu_iter");
++   nir_variable *last_var = nir_local_variable_create(
++      impl, glsl_uint_type(), "emu_iter_tid");
++   nir_push_if(b, nir_ine(b, tid, nir_load_var(b, last_var)));
++   nir_store_var(b, cnt_var, nir_imm_int(b, 0), 0x1);
++   nir_store_var(b, last_var, tid, 0x1);
++   nir_pop_if(b, NULL);
++   nir_def *cnt = nir_load_var(b, cnt_var);
++   nir_store_var(b, cnt_var, nir_iadd_imm(b, cnt, 1), 0x1);
++   nir_push_if(b, nir_uge_imm(b, cnt, trip));
++   nir_store_global(b, nir_imm_int(b, 1),
++                    nir_iadd_imm(b, nir_load_mesh_scratch_address(b),
++                                 overflow_off),
++                    .align_mul = 16);
++   nir_pop_if(b, NULL);
++   return nir_umin_imm(b, cnt, trip - 1);
 +}
 +
 +static nir_def *
@@ -596,7 +616,7 @@
  static VkResult
  vk_graphics_pipeline_emulate_mesh_with_gs(
     struct vk_device *device,
-@@ -2651,9 +3130,10 @@
+@@ -2651,9 +3150,10 @@
        return VK_SUCCESS;
  
     int mesh_idx = -1;
@@ -608,7 +628,7 @@
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
     }
-@@ -2704,24 +3184,243 @@
+@@ -2704,24 +3204,244 @@
         nir_instr_type_phi)
        return VK_SUCCESS;
  
@@ -705,9 +725,11 @@
 +      /* The capture pass suppresses output stores and reads
 +       * subgroup results as identities, so it is only sound
 +       * when no branch or loop-exit condition depends on a
-+       * subgroup result, capture sites inside loops have
-+       * loop-invariant sources, and no other state (shared
-+       * vars, atomics) is carried between lanes. */
++       * subgroup result and no other state (shared vars,
++       * atomics) is carried between lanes.  Loop-variant
++       * capture sites use iteration-indexed capture arrays
++       * (see the rewrite); loop trip counts are
++       * pass-independent by the condition check. */
 +      /* Float atomics on shared vars are excluded from the
 +       * capture combination (their results cannot be safely
 +       * placeholdered); integer atomics are suppressed in the
@@ -739,8 +761,8 @@
 +                   aop == nir_atomic_op_fmin || aop == nir_atomic_op_fmax)
 +                  return VK_SUCCESS;
 +            }
-+         }
-+      }
+          }
+       }
 +      {
 +         unsigned ninstr = 0;
 +         nir_foreach_block(block, mesh_impl)
@@ -753,8 +775,7 @@
 +            .vcap = ninstr + 16,
 +         };
 +         emu_taint_compute(mesh_impl, &taint);
-+         bool bad = emu_tainted_cf_condition(&mesh_impl->body, &taint) ||
-+                    emu_capture_loop_bad(mesh_impl, &taint);
++         bool bad = emu_tainted_cf_condition(&mesh_impl->body, &taint);
 +         if (!bad && shared_var_count > 0) {
 +            struct emu_taint staint = {
 +               .defs = ralloc_array(NULL, nir_def *, ninstr + 16),
@@ -780,7 +801,7 @@
 +            }
 +            ralloc_free(staint.defs);
 +            ralloc_free(staint.vars);
-          }
++         }
 +         if (!bad) {
 +            nir_foreach_block(block, mesh_impl) {
 +               nir_foreach_instr(instr, block) {
@@ -821,7 +842,7 @@
 +          compile_info->stages[task_idx0].precomp == NULL) {
 +         ralloc_free(mesh_nir);
 +         return VK_SUCCESS;
-       }
++      }
 +      const struct nir_shader_compiler_options *tnir_options0 =
 +         ops->get_nir_options(device->physical, MESA_SHADER_TASK,
 +                              &compile_info->stages[task_idx0].precomp->rs);
@@ -862,7 +883,7 @@
     }
  
     nir_shader *nir = nir_shader_clone(NULL, mesh_nir);
-@@ -2755,9 +3454,10 @@
+@@ -2755,9 +3475,10 @@
        pair->per_primitive = var->data.per_primitive;
        pair->is_indices =
           var->data.location == VARYING_SLOT_PRIMITIVE_INDICES;
@@ -875,7 +896,7 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2802,18 +3502,111 @@
+@@ -2802,18 +3523,123 @@
        }
        pair_count++;
     }
@@ -984,10 +1005,22 @@
 +      launch_idx = nir_load_mesh_draw_slot(&pb);
 +   }
 +
++   /* Loop-variant capture analysis: blocks/defs inside loops.
++    * Sites in loops with loop-variant sources use
++    * iteration-indexed capture arrays (trip-capped, overflow
++    * flagged); invariant sites keep the trip=1 layout. */
++   nir_block **loop_blocks = NULL;
++   unsigned loop_block_count = 0;
++   nir_def **loop_defs = NULL;
++   unsigned loop_def_count = 0;
++   emu_collect_loop_sets(impl, &loop_blocks, &loop_block_count,
++                         &loop_defs, &loop_def_count);
++   unsigned overflow_off = UINT_MAX;
++
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2827,6 +3620,368 @@
+@@ -2827,6 +3653,461 @@
              nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
  
              switch (intr->intrinsic) {
@@ -1043,10 +1076,30 @@
 +            case nir_intrinsic_rotate: {
 +               nir_def *value = intr->src[0].ssa;
 +               unsigned elem_B = value->num_components * (value->bit_size / 8);
++               unsigned trip = 1;
++               if (emu_ptr_in_list(block, (void **)loop_blocks,
++                                   loop_block_count) &&
++                   emu_ptr_in_list(intr->src[0].ssa, (void **)loop_defs,
++                                   loop_def_count)) {
++                  unsigned remaining =
++                     (have_task_stage ? 12 * 1024 : 32 * 1024) -
++                     scratch_total_B;
++                  trip = MIN2(64u, remaining / (total_threads * elem_B));
++                  if (trip < 2) {
++                     ralloc_free(nir);
++                     return VK_SUCCESS;
++                  }
++                  if (overflow_off == UINT_MAX) {
++                     overflow_off =
++                        (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) +
++                        scratch_total_B;
++                     scratch_total_B += 16;
++                  }
++               }
 +               unsigned site_off =
 +                  (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) +
 +                  scratch_total_B;
-+               scratch_total_B += align(total_threads * elem_B, 16);
++               scratch_total_B += align(total_threads * trip * elem_B, 16);
 +               if (scratch_total_B >
 +                   (have_task_stage ? 12 * 1024 : 32 * 1024)) {
 +                  ralloc_free(nir);
@@ -1057,11 +1110,18 @@
 +                  &b, nir_load_var(&b, capture_var), 0);
 +               nir_def *site_base = nir_iadd_imm(
 +                  &b, nir_load_mesh_scratch_address(&b), site_off);
++               nir_def *iter_idx = trip > 1 ?
++                  emu_loop_iter_index(&b, impl, tid_var, tid, trip,
++                                      overflow_off) : NULL;
++               nir_def *store_off =
++                  nir_imul_imm(&b, nir_u2u64(&b, tid), elem_B * trip);
++               if (iter_idx)
++                  store_off = nir_iadd(&b, store_off,
++                     nir_imul_imm(&b, nir_u2u64(&b, iter_idx), elem_B));
 +               nir_push_if(&b, is_capture);
 +               nir_store_global(&b, value,
-+                  nir_iadd(&b, site_base,
-+                           nir_imul_imm(&b, nir_u2u64(&b, tid), elem_B)),
-+                  .align_mul = 16);
++                                nir_iadd(&b, site_base, store_off),
++                                .align_mul = 16);
 +               nir_pop_if(&b, NULL);
 +
 +               nir_def *src_tid;
@@ -1117,10 +1177,14 @@
 +               }
 +               }
 +               src_tid = nir_umin_imm(&b, src_tid, total_threads - 1);
++               nir_def *load_off =
++                  nir_imul_imm(&b, nir_u2u64(&b, src_tid), elem_B * trip);
++               if (iter_idx)
++                  load_off = nir_iadd(&b, load_off,
++                     nir_imul_imm(&b, nir_u2u64(&b, iter_idx), elem_B));
 +               nir_def *val = nir_load_global(
 +                  &b, value->num_components, value->bit_size,
-+                  nir_iadd(&b, site_base,
-+                           nir_imul_imm(&b, nir_u2u64(&b, src_tid), elem_B)),
++                  nir_iadd(&b, site_base, load_off),
 +                  .align_mul = 16);
 +               nir_def_replace(&intr->def,
 +                               nir_bcsel(&b, is_capture, value, val));
@@ -1140,10 +1204,30 @@
 +                  intr->intrinsic == nir_intrinsic_vote_all ||
 +                  intr->intrinsic == nir_intrinsic_quad_vote_any ||
 +                  intr->intrinsic == nir_intrinsic_quad_vote_all;
++               unsigned trip = 1;
++               if (emu_ptr_in_list(block, (void **)loop_blocks,
++                                   loop_block_count) &&
++                   emu_ptr_in_list(intr->src[0].ssa, (void **)loop_defs,
++                                   loop_def_count)) {
++                  unsigned remaining =
++                     (have_task_stage ? 12 * 1024 : 32 * 1024) -
++                     scratch_total_B;
++                  trip = MIN2(64u, remaining / (total_threads * 4));
++                  if (trip < 2) {
++                     ralloc_free(nir);
++                     return VK_SUCCESS;
++                  }
++                  if (overflow_off == UINT_MAX) {
++                     overflow_off =
++                        (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) +
++                        scratch_total_B;
++                     scratch_total_B += 16;
++                  }
++               }
 +               unsigned site_off =
 +                  (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) +
 +                  scratch_total_B;
-+               scratch_total_B += align(total_threads * 4, 16);
++               scratch_total_B += align(total_threads * trip * 4, 16);
 +               if (scratch_total_B >
 +                   (have_task_stage ? 12 * 1024 : 32 * 1024)) {
 +                  ralloc_free(nir);
@@ -1154,10 +1238,17 @@
 +                  &b, nir_load_var(&b, capture_var), 0);
 +               nir_def *site_base = nir_iadd_imm(
 +                  &b, nir_load_mesh_scratch_address(&b), site_off);
++               nir_def *iter_idx = trip > 1 ?
++                  emu_loop_iter_index(&b, impl, tid_var, tid, trip,
++                                      overflow_off) : NULL;
++               nir_def *store_off =
++                  nir_imul_imm(&b, nir_u2u64(&b, tid), 4 * trip);
++               if (iter_idx)
++                  store_off = nir_iadd(&b, store_off,
++                     nir_imul_imm(&b, nir_u2u64(&b, iter_idx), 4));
 +               nir_push_if(&b, is_capture);
 +               nir_store_global(&b, nir_b2i32(&b, intr->src[0].ssa),
-+                  nir_iadd(&b, site_base,
-+                           nir_imul_imm(&b, nir_u2u64(&b, tid), 4)),
++                  nir_iadd(&b, site_base, store_off),
 +                  .align_mul = 16);
 +               nir_pop_if(&b, NULL);
 +
@@ -1172,9 +1263,13 @@
 +               for (unsigned li = 0; li < (is_quad ? 4u : 32u); li++) {
 +                  nir_def *idx = nir_iadd_imm(&b, base, li);
 +                  nir_def *lidx = nir_umin_imm(&b, idx, total_threads - 1);
++                  nir_def *pred_off =
++                     nir_imul_imm(&b, nir_u2u64(&b, lidx), 4 * trip);
++                  if (iter_idx)
++                     pred_off = nir_iadd(&b, pred_off,
++                        nir_imul_imm(&b, nir_u2u64(&b, iter_idx), 4));
 +                  nir_def *pred = nir_load_global(&b, 1, 32,
-+                     nir_iadd(&b, site_base,
-+                              nir_imul_imm(&b, nir_u2u64(&b, lidx), 4)),
++                     nir_iadd(&b, site_base, pred_off),
 +                     .align_mul = 16);
 +                  nir_def *active = nir_ult(&b, idx, bound);
 +                  nir_def *bit = nir_ishl(&b, nir_imm_int(&b, 1),
@@ -1236,10 +1331,30 @@
 +               const unsigned ncomp = value->num_components;
 +               const unsigned bits = value->bit_size;
 +               const unsigned elem_B = ncomp * (bits / 8);
++               unsigned trip = 1;
++               if (emu_ptr_in_list(block, (void **)loop_blocks,
++                                   loop_block_count) &&
++                   emu_ptr_in_list(intr->src[0].ssa, (void **)loop_defs,
++                                   loop_def_count)) {
++                  unsigned remaining =
++                     (have_task_stage ? 12 * 1024 : 32 * 1024) -
++                     scratch_total_B;
++                  trip = MIN2(64u, remaining / (total_threads * elem_B));
++                  if (trip < 2) {
++                     ralloc_free(nir);
++                     return VK_SUCCESS;
++                  }
++                  if (overflow_off == UINT_MAX) {
++                     overflow_off =
++                        (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) +
++                        scratch_total_B;
++                     scratch_total_B += 16;
++                  }
++               }
 +               unsigned site_off =
 +                  (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) +
 +                  scratch_total_B;
-+               scratch_total_B += align(total_threads * elem_B, 16);
++               scratch_total_B += align(total_threads * trip * elem_B, 16);
 +               if (scratch_total_B >
 +                   (have_task_stage ? 12 * 1024 : 32 * 1024)) {
 +                  ralloc_free(nir);
@@ -1250,11 +1365,18 @@
 +                  &b, nir_load_var(&b, capture_var), 0);
 +               nir_def *site_base = nir_iadd_imm(
 +                  &b, nir_load_mesh_scratch_address(&b), site_off);
++               nir_def *iter_idx = trip > 1 ?
++                  emu_loop_iter_index(&b, impl, tid_var, tid, trip,
++                                      overflow_off) : NULL;
++               nir_def *store_off =
++                  nir_imul_imm(&b, nir_u2u64(&b, tid), elem_B * trip);
++               if (iter_idx)
++                  store_off = nir_iadd(&b, store_off,
++                     nir_imul_imm(&b, nir_u2u64(&b, iter_idx), elem_B));
 +               nir_push_if(&b, is_capture);
 +               nir_store_global(&b, value,
-+                  nir_iadd(&b, site_base,
-+                           nir_imul_imm(&b, nir_u2u64(&b, tid), elem_B)),
-+                  .align_mul = 16);
++                                nir_iadd(&b, site_base, store_off),
++                                .align_mul = 16);
 +               nir_pop_if(&b, NULL);
 +
 +               /* Scalar identity, splatted over components. */
@@ -1315,9 +1437,13 @@
 +               for (unsigned li = 0; li < 32; li++) {
 +                  nir_def *idx = nir_iadd_imm(&b, base, li);
 +                  nir_def *lidx = nir_umin_imm(&b, idx, total_threads - 1);
++                  nir_def *load_off =
++                     nir_imul_imm(&b, nir_u2u64(&b, lidx), elem_B * trip);
++                  if (iter_idx)
++                     load_off = nir_iadd(&b, load_off,
++                        nir_imul_imm(&b, nir_u2u64(&b, iter_idx), elem_B));
 +                  nir_def *val = nir_load_global(&b, ncomp, bits,
-+                     nir_iadd(&b, site_base,
-+                              nir_imul_imm(&b, nir_u2u64(&b, lidx), elem_B)),
++                     nir_iadd(&b, site_base, load_off),
 +                     .align_mul = 16);
 +                  nir_def *folded = emu_apply_reduction(&b, op, acc, val);
 +                  acc = nir_bcsel(&b, nir_ult(&b, idx, bound), folded, acc);
@@ -1356,7 +1482,7 @@
              case nir_intrinsic_load_local_invocation_id:
                 nir_def_replace(&intr->def,
                                 emu_local_id_vec(&b, nir_load_var(&b, tid_var),
-@@ -2836,6 +3991,14 @@
+@@ -2836,6 +4117,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -1371,7 +1497,7 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +4055,75 @@
+@@ -2892,10 +4181,75 @@
                       break;
                    }
                 }
@@ -1451,7 +1577,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2909,7 +4137,13 @@
+@@ -2909,7 +4263,13 @@
                       ralloc_free(nir);
                       return VK_SUCCESS;
                    }
@@ -1465,7 +1591,7 @@
                    nir_instr_remove(&intr->instr);
                 } else {
                    const struct glsl_type *t = orig->type;
-@@ -2921,6 +4155,60 @@
+@@ -2921,6 +4281,60 @@
                 }
                 break;
              }
@@ -1526,7 +1652,17 @@
              case nir_intrinsic_set_vertex_and_primitive_count:
                 nir_store_var(&b, vert_count_var, intr->src[0].ssa, 0x1);
                 nir_store_var(&b, prim_count_var, intr->src[1].ssa, 0x1);
-@@ -2944,9 +4232,28 @@
+@@ -2936,6 +4350,9 @@
+       }
+    }
+ 
++   ralloc_free(loop_blocks);
++   ralloc_free(loop_defs);
++
+    /* Wrap the body in the per-thread loop: extract the original
+     * body, emit loop head, reinsert the body inside the loop. */
+    nir_builder b = nir_builder_create(impl);
+@@ -2944,9 +4361,34 @@
     nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
                                          nir_after_impl(impl));
     b.cursor = junction;
@@ -1535,6 +1671,12 @@
 +    * computes).  Counts and elect flags reset each pass so
 +    * only the final pass's state reaches the emit phase. */
 +   nir_store_var(&b, pass_var, nir_imm_int(&b, 0), 0x1);
++   if (overflow_off != UINT_MAX) {
++      nir_store_global(&b, nir_imm_int(&b, 0),
++                       nir_iadd_imm(&b, nir_load_mesh_scratch_address(&b),
++                                    overflow_off),
++                       .align_mul = 16);
++   }
 +   nir_loop *pass_loop = nir_push_loop(&b);
 +   nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, pass_var),
 +                                capture_needed ? 2 : 1));
@@ -1555,17 +1697,39 @@
     nir_loop *loop = nir_push_loop(&b);
     nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
                                  total_threads));
-@@ -2954,6 +4261,9 @@
+@@ -2954,8 +4396,20 @@
     nir_store_var(&b, tid_var,
                   nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
     nir_pop_loop(&b, loop);
+-
+-   /* Emit phase: one GS primitive per mesh primitive. */
 +   nir_store_var(&b, pass_var,
 +                 nir_iadd_imm(&b, nir_load_var(&b, pass_var), 1), 0x1);
 +   nir_pop_loop(&b, pass_loop);
- 
-    /* Emit phase: one GS primitive per mesh primitive. */
++
++   /* Emit phase: one GS primitive per mesh primitive.  Skipped
++    * when a loop-variant capture overflowed its iteration cap
++    * (results would be wrong; emitting nothing is safer). */
++   if (overflow_off != UINT_MAX) {
++      nir_push_if(&b, nir_ieq_imm(&b,
++         nir_load_global(&b, 1, 32,
++            nir_iadd_imm(&b, nir_load_mesh_scratch_address(&b),
++                         overflow_off),
++            .align_mul = 16), 0));
++   }
     {
-@@ -3052,6 +4362,11 @@
+       nir_def *vc = nir_umin_imm(&b, nir_load_var(&b, vert_count_var),
+                                  max_verts_out);
+@@ -3045,6 +4499,8 @@
+                     0x1);
+       nir_pop_loop(&b, loop2);
+    }
++   if (overflow_off != UINT_MAX)
++      nir_pop_if(&b, NULL);
+ 
+    /* The original mesh output variables are now dead (all accesses
+     * redirected to scratch); DCE their remaining deref chains and
+@@ -3052,6 +4508,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -1577,7 +1741,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +4383,8 @@
+@@ -3068,7 +4529,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -1587,7 +1751,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +4511,302 @@
+@@ -3195,6 +4657,302 @@
        }
     }
  
