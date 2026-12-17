@@ -1,7 +1,7 @@
 pkgbase = vulkan-nouveau-aliveos
 	pkgdesc = Open-source Vulkan driver for NVIDIA GPUs (AliveOS NVK / Fermi research fork)
 	pkgver = 26.3.2
-	pkgrel = 28
+	pkgrel = 29
 	epoch = 1
 	url = https://github.com/Twilight0/vulkan-nouveau-aliveos
 	arch = x86_64
@@ -43,7 +43,7 @@ pkgbase = vulkan-nouveau-aliveos
 	depends = zlib
 	depends = zstd
 	optdepends = vulkan-mesa-layers: additional vulkan layers
-	provides = vulkan-nouveau=1:26.3.2-28
+	provides = vulkan-nouveau=1:26.3.2-29
 	provides = vulkan-driver
 	conflicts = vulkan-nouveau
 	options = !lto
@@ -80,6 +80,7 @@ pkgbase = vulkan-nouveau-aliveos
 	source = 0030-nouveau-nvk-zcull-max-region-width.patch
 	source = 0031-nouveau-nak-gate-new-passes-by-sm.patch
 	source = 0032-nouveau-nvk-enable-vulkan-1.4-maxwell-host-image-copy.patch
+	source = 0033-nouveau-nak-prepass-reject-cycle-worse-orders.patch
 	source = xml-1.2.1.tar.gz::https://static.crates.io/crates/xml/1.2.1/download
 	source = zerocopy-0.8.13.tar.gz::https://static.crates.io/crates/zerocopy/0.8.13/download
 	source = ucd-trie-0.1.6.tar.gz::https://static.crates.io/crates/ucd-trie/0.1.6/download
@@ -143,6 +144,7 @@ pkgbase = vulkan-nouveau-aliveos
 	sha256sums = 7f41a92a11bd66e34ee2d451acd14978af40b80b9765997ae54a145d78a25747
 	sha256sums = 932a4faf35ffe8c69be6acf75341aea286049ea4103345ccb185fc2afa986183
 	sha256sums = 7367ae562140bcdc9f498c892b8da9d774ce02b99eca8342a0a87f2036ef906c
+	sha256sums = 32db9056fd13bc51d1d6a408faa7151d5dd26f5780b1785482861e08ec026024
 	sha256sums = b8aa498d22c9bbaf482329839bc5620c46be275a19a812e9a22a2b07529a642a
 	sha256sums = 67914ab451f3bfd2e69e5e9d2ef3858484e7074d63f204fd166ec391b54de21d
 	sha256sums = ed646292ffc8188ef8ea4d1e0e0150fb15a5c2e12ad9b8fc191ae7a8a7f3c4b9
