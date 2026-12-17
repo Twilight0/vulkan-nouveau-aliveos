@@ -1691,7 +1691,7 @@
     struct nvk_cbuf_group {
        uint16_t dirty;
        struct nvk_cbuf cbufs[16];
-@@ -538,6 +543,19 @@
+@@ -538,6 +543,29 @@
                                  uint32_t groupCountY,
                                  uint32_t groupCountZ);
  
@@ -1707,6 +1707,16 @@
 +                                         uint32_t groupCountX,
 +                                         uint32_t groupCountY,
 +                                         uint32_t groupCountZ);
++
++/* Indirect form of nvk_cmd_dispatch_with_root_and_desc for the
++ * emulated task shader: grid dimensions are read from GPU
++ * memory at indirect_addr (Fermi/Maxwell launch path). */
++VkResult nvk_cmd_dispatch_indirect_with_root_and_desc(struct nvk_cmd_buffer *cmd,
++                                         struct nvk_shader *shader,
++                                         const struct nvk_descriptor_state *desc,
++                                         const void *root,
++                                         size_t root_size,
++                                         uint64_t indirect_addr);
 +
  void nvk_cmd_fill_memory_ce(struct nvk_cmd_buffer *cmd,
                              uint64_t dst_addr, uint64_t size,
@@ -1787,10 +1797,154 @@
                                          root, root_size,
                                          group_count,
                                          &qmd_addr, NULL);
-@@ -697,6 +698,19 @@
+@@ -696,6 +697,162 @@
+    P_IMMD(p, NVA0C0, SET_RENDER_ENABLE_OVERRIDE, MODE_USE_RENDER_ENABLE);
  }
  
- void
++
++static void nvk_cmd_compute_indirect_copy(struct nvk_cmd_buffer *cmd,
++                                         uint64_t dst_addr,
++                                         uint64_t src_addr, uint32_t size);
++
++/* Fermi/Maxwell form of nvk_cmd_dispatch_with_root_and_desc with
++ * the grid dimensions read from GPU memory (the first 12 bytes
++ * at indirect_addr, i.e. a VkDrawMeshTasksIndirectCommandEXT /
++ * VkDispatchIndirectCommand groupCount): the group count is
++ * DMA-copied into the uploaded root table and the launch macro
++ * reads the raster size from the same buffer.  Used to run the
++ * emulated task shader per indirect mesh draw, where the grid
++ * is only known on the GPU. */
++VkResult
++nvk_cmd_dispatch_indirect_with_root_and_desc(struct nvk_cmd_buffer *cmd,
++                                              struct nvk_shader *shader,
++                                              const struct nvk_descriptor_state *desc,
++                                              const void *root,
++                                              size_t root_size,
++                                              uint64_t indirect_addr)
++{
++   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++
++   if (nvk_cmd_buffer_compute_cls(cmd) >= KEPLER_COMPUTE_A) {
++      /* PCAS/QMD path (Kepler+): upload the QMD with placeholder
++       * dims, then patch both the root group_count and the QMD
++       * dispatch-size fields from the indirect buffer before
++       * scheduling, mirroring CmdDispatchIndirect2KHR.  Only
++       * the first 12 bytes (x,y,z) are copied: the indirect
++       * buffer holds mesh commands, not dispatch commands. */
++      uint64_t qmd_addr = 0, root_desc_addr = 0;
++      const uint32_t placeholder[3] = { 1, 1, 1 };
++      VkResult result = nvk_cmd_upload_qmd(cmd, shader, desc, root, root_size,
++                                           (uint32_t *)placeholder,
++                                           &qmd_addr, &root_desc_addr);
++      if (result != VK_SUCCESS)
++         return result;
++
++      if (shader != NULL)
++         nvk_device_ensure_slm(dev, shader->info.slm_size,
++                               shader->info.crs_size);
++
++      const uint64_t root_desc_group_count_addr =
++         root_desc_addr +
++         offsetof(struct nvk_root_descriptor_table, cs.group_count);
++      nvk_cmd_compute_indirect_copy(cmd, root_desc_group_count_addr,
++                                    indirect_addr, 12);
++
++      struct nak_qmd_dispatch_size_layout qmd_layout =
++         nak_get_qmd_dispatch_size_layout(&pdev->nvkmd->dev_info);
++
++      assert(qmd_layout.x_start % 32 == 0 &&
++             qmd_layout.x_end == qmd_layout.x_start + 32);
++      assert(qmd_layout.x_start % 8 == 0 &&
++             qmd_layout.x_end % 8 == 0 &&
++             qmd_layout.y_start % 8 == 0 &&
++             qmd_layout.y_end % 8 == 0 &&
++             qmd_layout.z_start % 8 == 0 &&
++             qmd_layout.z_end % 8 == 0);
++
++      if (qmd_layout.z_start == qmd_layout.y_start + 32) {
++         nvk_cmd_compute_indirect_copy(cmd, qmd_addr + qmd_layout.x_start / 8,
++                                       indirect_addr, 12);
++      } else {
++         nvk_cmd_compute_indirect_copy(
++            cmd, qmd_addr + qmd_layout.x_start / 8,
++            indirect_addr + offsetof(struct VkDrawMeshTasksIndirectCommandEXT, groupCountX),
++            sizeof(uint32_t));
++         nvk_cmd_compute_indirect_copy(
++            cmd, qmd_addr + qmd_layout.y_start / 8,
++            indirect_addr + offsetof(struct VkDrawMeshTasksIndirectCommandEXT, groupCountY),
++            sizeof(uint16_t));
++         nvk_cmd_compute_indirect_copy(
++            cmd, qmd_addr + qmd_layout.z_start / 8,
++            indirect_addr + offsetof(struct VkDrawMeshTasksIndirectCommandEXT, groupCountZ),
++            sizeof(uint16_t));
++      }
++
++      struct nv_push *p = nvk_cmd_buffer_push(cmd, 4);
++      /* No SET_RENDER_ENABLE_OVERRIDE here (unlike the direct
++       * dispatch helper): the count flag set by the caller
++       * must gate this launch. */
++      P_MTHD(p, NVA0C0, SEND_PCAS_A);
++      P_NVA0C0_SEND_PCAS_A(p, qmd_addr >> 8);
++      if (nvk_cmd_buffer_compute_cls(cmd) <= TURING_COMPUTE_A) {
++         P_IMMD(p, NVA0C0, SEND_SIGNALING_PCAS_B, {
++               .invalidate = INVALIDATE_TRUE,
++               .schedule = SCHEDULE_TRUE
++         });
++      } else {
++         P_IMMD(p, NVC6C0, SEND_SIGNALING_PCAS2_B,
++                PCAS_ACTION_INVALIDATE_COPY_SCHEDULE);
++      }
++      return VK_SUCCESS;
++   }
++
++   const uint32_t min_cbuf_alignment = nvk_min_cbuf_alignment(&pdev->info);
++   uint64_t root_desc_addr = 0;
++   VkResult result = nvk_cmd_buffer_upload_data(cmd, root, root_size,
++                                                min_cbuf_alignment,
++                                                &root_desc_addr);
++   if (result != VK_SUCCESS)
++      return result;
++
++   if (shader != NULL) {
++      nvk_device_ensure_slm(dev, shader->info.slm_size,
++                            shader->info.crs_size);
++   }
++
++   const uint64_t dst = root_desc_addr +
++      offsetof(struct nvk_root_descriptor_table, cs.group_count);
++   struct nv_push *cp = nvk_cmd_buffer_push(cmd, 11);
++   P_MTHD(cp, NV9039, OFFSET_OUT_UPPER);
++   P_NV9039_OFFSET_OUT_UPPER(cp, dst >> 32);
++   P_NV9039_OFFSET_OUT(cp, dst);
++   P_MTHD(cp, NV9039, OFFSET_IN_UPPER);
++   P_NV9039_OFFSET_IN_UPPER(cp, indirect_addr >> 32);
++   P_NV9039_OFFSET_IN(cp, indirect_addr);
++   P_NV9039_PITCH_IN(cp, 12);
++   P_NV9039_PITCH_OUT(cp, 12);
++   P_NV9039_LINE_LENGTH_IN(cp, 12);
++   P_NV9039_LINE_COUNT(cp, 1);
++   P_IMMD(cp, NV9039, LAUNCH_DMA, {
++         .src_memory_layout = SRC_MEMORY_LAYOUT_PITCH,
++         .dst_memory_layout = DST_MEMORY_LAYOUT_PITCH,
++         .completion_type = COMPLETION_TYPE_FLUSH_ONLY,
++      });
++
++   nvk_cmd_dispatch_fermi_setup(cmd, shader, desc, root_desc_addr, root_size);
++
++   struct nv_push *p = nvk_cmd_buffer_push(cmd, 1);
++   P_1INC(p, NV90C0, CALL_MME_MACRO(NVK_MME_LAUNCH_GRID_INDIRECT));
++   nv_push_update_count(p, 3);
++   nvk_cmd_buffer_push_indirect(cmd, indirect_addr,
++                                sizeof(VkDispatchIndirectCommand));
++
++   if (nvk_cmd_buffer_queue_flags(cmd) & VK_QUEUE_GRAPHICS_BIT)
++      cmd->state.gfx.fermi_cb0_dirty = true;
++
++   return VK_SUCCESS;
++}
++
++void
 +nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,
 +                           struct nvk_shader *shader,
 +                           const void *root,
@@ -1803,10 +1957,9 @@
 +                                       groupCountX, groupCountY, groupCountZ);
 +}
 +
-+void
+ void
  nvk_cmd_dispatch_shader(struct nvk_cmd_buffer *cmd,
                          struct nvk_shader *shader,
-                         const void *push_data, size_t push_size,
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
 @@ -22,6 +22,8 @@
@@ -2039,6 +2192,156 @@
        p = nvk_cmd_buffer_push(cmd, 4);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
        P_INLINE_DATA(p, x);
+@@ -6063,21 +6255,134 @@
+    P_INLINE_DATA(p, vk_to_nv9097_primitive_topology(
+                       VK_PRIMITIVE_TOPOLOGY_POINT_LIST));
+ 
++   const bool has_task = cmd->state.gfx.mesh_task_shader != NULL;
++
+    for (uint32_t base = 0; base < max_draws; base += chunk_max) {
+       const uint32_t chunk = MIN2(chunk_max, max_draws - base);
+ 
+-      result = nvk_cmd_write_mesh_indirect_params(cmd, src_addr, stride,
+-                                                  count_addr, max_draws,
+-                                                  base, chunk,
+-                                                  params_addr, flags_addr);
+-      if (result != VK_SUCCESS) {
+-         vk_command_buffer_set_error(&cmd->vk, result);
+-         return;
++      /* The prepass only writes the count flags the task path
++       * still needs; its param structs are unused there (draw
++       * params come from the task scratch header). */
++      if (!has_task || has_count) {
++         result = nvk_cmd_write_mesh_indirect_params(cmd, src_addr, stride,
++                                                     count_addr, max_draws,
++                                                     base, chunk,
++                                                     params_addr, flags_addr);
++         if (result != VK_SUCCESS) {
++            vk_command_buffer_set_error(&cmd->vk, result);
++            return;
++         }
+       }
+ 
+       for (uint32_t i = 0; i < chunk; i++) {
+          const uint32_t draw_idx = base + i;
+ 
++         if (has_task) {
++            /* Dispatch the emulated task shader for this draw
++             * with grid dims from its indirect command, into a
++             * fresh scratch allocation, then emit the GS draw
++             * from the task scratch header (slot-0 dims and the
++             * atomic total, the uniform-launch fallback: the
++             * per-launch count is GPU-side only here).  The
++             * count flag gates both the Fermi-path compute
++             * launch and the GS draw. */
++            struct nvk_cmd_mem *task_scratch_mem;
++            result = nvk_cmd_buffer_alloc_mem(cmd, false, &task_scratch_mem);
++            if (result != VK_SUCCESS) {
++               vk_command_buffer_set_error(&cmd->vk, result);
++               return;
++            }
++            const uint64_t task_scratch_addr =
++               task_scratch_mem->mem->va->addr;
++            memset(task_scratch_mem->mem->map, 0, 4096);
++            ((uint32_t *)task_scratch_mem->mem->map)[1] = 1;
++            nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
++                                          mesh_scratch_addr,
++                                          task_scratch_addr);
++
++            if (has_count) {
++               const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
++               p = nvk_cmd_buffer_push(cmd, 4);
++               P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
++               P_NV9097_SET_GLOBAL_RENDER_ENABLE_A(p, flag_addr >> 32);
++               P_NV9097_SET_GLOBAL_RENDER_ENABLE_B(p, flag_addr & 0xfffffff0);
++               P_NV9097_SET_GLOBAL_RENDER_ENABLE_C(p, MODE_RENDER_IF_NOT_EQUAL);
++            }
++
++            struct nvk_descriptor_state task_desc =
++               cmd->state.gfx.descriptors;
++            const uint32_t base_wg[3] = { 0, 0, 0 };
++            const uint32_t group_count[3] = { 0, 0, 0 }; /* patched from GPU */
++            nvk_descriptor_state_set_root_array(cmd, &task_desc,
++                                                cs.base_group, 0, 3, base_wg);
++            nvk_descriptor_state_set_root_array(cmd, &task_desc,
++                                                cs.group_count, 0, 3, group_count);
++            result = nvk_cmd_dispatch_indirect_with_root_and_desc(
++               cmd, cmd->state.gfx.mesh_task_shader, &task_desc,
++               task_desc.root, sizeof(task_desc.root),
++               src_addr + (uint64_t)draw_idx * stride);
++            if (result != VK_SUCCESS) {
++               vk_command_buffer_set_error(&cmd->vk, result);
++               return;
++            }
++
++            {
++               VkMemoryBarrier2 bar = {
++                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
++                  .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
++                                  VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
++                  .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
++                  .dstStageMask = VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
++                                  VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
++                  .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
++                                   VK_ACCESS_2_MEMORY_WRITE_BIT,
++               };
++               VkDependencyInfo dep = {
++                  .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
++                  .memoryBarrierCount = 1,
++                  .pMemoryBarriers = &bar,
++               };
++               nvk_cmd_flush_wait_dep(cmd, &dep, true);
++            }
++
++            p = nvk_cmd_buffer_push(cmd, 2);
++            P_IMMD_WORD(p, NVA0C0, WAIT_FOR_IDLE, 0);
++            __push_immd(p, SUBC_NV9097, NV906F_SET_REFERENCE, 0);
++
++            p = nvk_cmd_buffer_push(cmd, 2);
++            P_IMMD(p, NV9097, INVALIDATE_SHADER_CACHES, {
++                  .data = DATA_TRUE,
++                  .flush_data = FLUSH_DATA_TRUE,
++                  .constant = true,
++               });
++            P_IMMD(p, NV9097, INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, {
++                  .lines = LINES_ALL,
++               });
++
++            nvk_cmd_flush_gfx_state(cmd);
++
++            if (has_count) {
++               const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
++               p = nvk_cmd_buffer_push(cmd, 4);
++               P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
++               P_NV9097_SET_GLOBAL_RENDER_ENABLE_A(p, flag_addr >> 32);
++               P_NV9097_SET_GLOBAL_RENDER_ENABLE_B(p, flag_addr & 0xfffffff0);
++               P_NV9097_SET_GLOBAL_RENDER_ENABLE_C(p, MODE_RENDER_IF_NOT_EQUAL);
++            }
++
++            p = nvk_cmd_buffer_push(cmd, 1);
++            P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
++            nv_push_update_count(p, 3);
++            nvk_cmd_buffer_push_indirect(cmd, task_scratch_addr + 16, 12);
++
++            p = nvk_cmd_buffer_push(cmd, 2);
++            P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
++            P_INLINE_DATA(p, 0 /* draw_index */);
++            nv_push_update_count(p, 4);
++            nvk_cmd_buffer_push_indirect(cmd, task_scratch_addr, 16);
++            continue;
++         }
++
+          if (has_count) {
+             const uint64_t flag_addr = flags_addr + (uint64_t)i * 32;
+             p = nvk_cmd_buffer_push(cmd, 4);
+@@ -6101,6 +6406,7 @@
+       }
+    }
+ 
++
+    if (has_count) {
+       p = nvk_cmd_buffer_push(cmd, 4);
+       P_MTHD(p, NV9097, SET_GLOBAL_RENDER_ENABLE_A);
 --- a/src/nouveau/vulkan/nvk_physical_device.c
 +++ b/src/nouveau/vulkan/nvk_physical_device.c
 @@ -728,9 +728,9 @@

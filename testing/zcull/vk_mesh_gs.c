@@ -849,6 +849,8 @@ int main(void)
         { "mesh elect 1x1x1", 10, 1 },
         { "mesh xlanes 1x1x1", 11, 1 },
         { "mesh cf 1x1x1", 12, 1 },
+        { "task indirect2 fixed=2", 13, 2 },
+        { "task indirectCount count=1", 14, 1 },
     };
     int failures = 0;
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
@@ -876,6 +878,7 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 13 ? pipe2 :
                           cases[tc].kind == 9 ? pipe :
                           cases[tc].kind >= 12 ? pipe10 :
                           cases[tc].kind >= 11 ? pipe9 :
@@ -889,6 +892,10 @@ int main(void)
         if (cases[tc].kind == 0) {
             draw_mesh(cmd, 1, 1, 1);
             draw_mesh(cmd, 2, 2, 1);
+        } else if (cases[tc].kind == 13) {
+            draw_mesh_indirect2(cmd, indirect_buf, 0, 2, 12);
+        } else if (cases[tc].kind == 14) {
+            draw_mesh_indirect_count2(cmd, indirect_buf, 0, count_buf, 0, 2, 12);
         } else if (cases[tc].kind == 9) {
             draw_mesh_indirect_count2(cmd, indirect_buf, 0, count_buf, 0, 2100, 12);
         } else if (cases[tc].kind >= 3) {
