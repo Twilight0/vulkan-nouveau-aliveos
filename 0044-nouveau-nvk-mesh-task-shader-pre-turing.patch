@@ -29,6 +29,17 @@
 # the current index) or, for larger grids, a single slot-0
 # draw.  Mesh-only pipelines keep the phase-1/2 recording.
 #
+#
+# Mesh user shared variables are staged in the scratch staging
+# region (GS cannot use shared memory on this generation):
+# each variable gets a slot after the mesh output slots, loads
+# and stores are redirected to global accesses (partial vector
+# stores become read-modify-write), deref atomics become global
+# atomics, and the variables are removed once rewritten.  The
+# serial per-thread loop makes this behave as sequential
+# thread execution, so cross-thread communication works when
+# producers precede consumers in thread order (the usual
+# thread-0-produces-then-barrier pattern).
 # taskShader is advertised on MAXWELL_A+ (Turing keeps its
 # hardware path).  Unsupported shapes (subgroup ops in task or
 # mesh, task_payload atomic intrinsics, direct
@@ -78,7 +89,7 @@
  };
  
  /* Packed size/alignment approximations (std430-style) used only for
-@@ -2640,6 +2654,84 @@
+@@ -2640,6 +2654,102 @@
     return nir_vec3(b, x, y, z);
  }
  
@@ -160,10 +171,28 @@
 +   return nir_iadd(b, addr, nir_imul_imm(b, nir_u2u64(b, slot), stride));
 +}
 +
++/* Scratch address of a mesh user shared variable access.  GS
++ * cannot use shared variables on this generation (illegal in
++ * GS, corrupts the SPH buffer), so each shared variable gets a
++ * slot in the staging region; the serial per-thread loop makes
++ * plain loads/stores (and barriers dropped) behave as if the
++ * threads ran one after another.  Cross-thread communication
++ * therefore works when producers precede consumers in thread
++ * order, which covers the usual thread-0-produces pattern. */
++static nir_def *
++emu_shared_slot_addr(nir_builder *b, unsigned offset_B,
++                     nir_deref_instr *orig,
++                     const struct glsl_type *root_type)
++{
++   nir_def *base = nir_iadd_imm(b, nir_load_mesh_scratch_address(b),
++                                offset_B);
++   return emu_scratch_addr_from_base(b, base, orig, root_type);
++}
++
  static VkResult
  vk_graphics_pipeline_emulate_mesh_with_gs(
     struct vk_device *device,
-@@ -2651,9 +2743,10 @@
+@@ -2651,9 +2761,10 @@
        return VK_SUCCESS;
  
     int mesh_idx = -1;
@@ -175,7 +204,20 @@
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
     }
-@@ -2718,12 +2811,76 @@
+@@ -2704,10 +2815,8 @@
+        nir_instr_type_phi)
+       return VK_SUCCESS;
+ 
+-   nir_foreach_variable_with_modes(var, mesh_nir, nir_var_mem_shared) {
+-      (void)var;
+-      return VK_SUCCESS; /* user shared vars are out of scope */
+-   }
++   /* User shared variables are staged in scratch (see
++    * emu_shared_slot_addr); collected on the clone below. */
+ 
+    nir_foreach_function_impl(impl, mesh_nir) {
+       nir_foreach_block(block, impl) {
+@@ -2718,12 +2827,76 @@
              const char *name = nir_intrinsic_infos[intr->intrinsic].name;
              if (strstr(name, "subgroup") || strstr(name, "shuffle") ||
                  strstr(name, "ballot") || strstr(name, "read_invocation") ||
@@ -253,7 +295,7 @@
     nir_shader *nir = nir_shader_clone(NULL, mesh_nir);
     if (nir == NULL)
        return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-@@ -2755,9 +2912,10 @@
+@@ -2755,9 +2928,10 @@
        pair->per_primitive = var->data.per_primitive;
        pair->is_indices =
           var->data.location == VARYING_SLOT_PRIMITIVE_INDICES;
@@ -266,7 +308,7 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2802,6 +2960,35 @@
+@@ -2802,11 +2976,63 @@
        }
        pair_count++;
     }
@@ -302,7 +344,35 @@
     if (pair_count == 0) {
        ralloc_free(nir);
        return VK_SUCCESS;
-@@ -2814,6 +3001,20 @@
+    }
+ 
++   /* Assign each user shared variable a staging slot after the
++    * mesh output slots, within the same staging budget. */
++   struct emu_shared_var {
++      nir_variable *var;
++      unsigned offset_B;
++   } shared_vars[64];
++   unsigned shared_count = 0;
++   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared) {
++      if (shared_count >= ARRAY_SIZE(shared_vars)) {
++         ralloc_free(nir);
++         return VK_SUCCESS;
++      }
++      shared_vars[shared_count].var = var;
++      shared_vars[shared_count].offset_B =
++         (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) + scratch_total_B;
++      scratch_total_B += align(emu_type_size_B(var->type), 16);
++      if (scratch_total_B > (have_task_stage ? 12 * 1024 : 32 * 1024)) {
++         ralloc_free(nir);
++         return VK_SUCCESS;
++      }
++      shared_count++;
++   }
++
+    nir_variable *tid_var =
+       nir_local_variable_create(impl, glsl_uint_type(), "emu_tid");
+    nir_variable *vert_count_var =
+@@ -2814,6 +3040,20 @@
     nir_variable *prim_count_var =
        nir_local_variable_create(impl, glsl_uint_type(), "emu_prim_count");
  
@@ -323,7 +393,7 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2836,6 +3037,14 @@
+@@ -2836,6 +3076,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -338,12 +408,66 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2894,8 +3103,17 @@
+@@ -2892,10 +3140,69 @@
+                      break;
+                   }
                 }
-                if (pair == NULL)
-                   break; /* not a mesh output (shouldn't happen) */
+-               if (pair == NULL)
+-                  break; /* not a mesh output (shouldn't happen) */
 -               nir_def *addr = emu_scratch_addr_for_deref(
 -                  &b, orig, pair->slot_offset_B, pair->mesh_var->type);
++               struct emu_shared_var *svar = NULL;
++               if (pair == NULL) {
++                  for (unsigned i = 0; i < shared_count; i++) {
++                     if (shared_vars[i].var == orig_var) {
++                        svar = &shared_vars[i];
++                        break;
++                     }
++                  }
++                  if (svar == NULL)
++                     break; /* not a mesh output (shouldn't happen) */
++                  const struct glsl_type *t = orig ? orig->type : NULL;
++                  if (t == NULL || glsl_type_is_array(t) ||
++                      glsl_type_is_struct(t) || glsl_type_is_matrix(t)) {
++                     ralloc_free(nir);
++                     return VK_SUCCESS;
++                  }
++                  nir_def *addr = emu_shared_slot_addr(
++                     &b, svar->offset_B, orig, orig_var->type);
++                  if (addr == NULL) {
++                     ralloc_free(nir);
++                     return VK_SUCCESS;
++                  }
++                  if (is_store) {
++                     unsigned mask = nir_intrinsic_write_mask(intr);
++                     nir_def *value = intr->src[1].ssa;
++                     unsigned ncomp = value->num_components;
++                     if (mask != BITFIELD_MASK(ncomp)) {
++                        /* Partial vector store: read-modify-write
++                         * against the slot. */
++                        nir_def *old = nir_load_global(
++                           &b, ncomp, value->bit_size, addr,
++                           .align_mul = 16);
++                        nir_def *comps[4];
++                        for (unsigned c = 0; c < ncomp; c++) {
++                           comps[c] = (mask & (1u << c)) ?
++                              nir_channel(&b, value, c) :
++                              nir_channel(&b, old, c);
++                        }
++                        value = ncomp == 1 ? comps[0] :
++                                 nir_vec(&b, comps, ncomp);
++                     }
++                     nir_store_global(&b, value, addr, .align_mul = 16);
++                     nir_instr_remove(&intr->instr);
++                  } else {
++                     nir_def *val = nir_load_global(
++                        &b, glsl_get_vector_elements(t),
++                        glsl_base_type_get_bit_size(glsl_get_base_type(t)),
++                        addr, .align_mul = 16);
++                     nir_def_replace(&intr->def, val);
++                  }
++                  break;
++               }
 +               nir_def *addr;
 +               if (pair->is_payload) {
 +                  nir_def *base = emu_payload_slot_addr(
@@ -358,10 +482,54 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -3052,6 +3270,10 @@
+@@ -2921,6 +3228,42 @@
+                }
+                break;
+             }
++            case nir_intrinsic_deref_atomic:
++            case nir_intrinsic_deref_atomic_swap: {
++               nir_deref_instr *orig = nir_src_as_deref(intr->src[0]);
++               nir_variable *orig_var =
++                  orig ? nir_deref_instr_get_variable(orig) : NULL;
++               struct emu_shared_var *svar = NULL;
++               for (unsigned i = 0; i < shared_count; i++) {
++                  if (shared_vars[i].var == orig_var) {
++                     svar = &shared_vars[i];
++                     break;
++                  }
++               }
++               if (svar == NULL) {
++                  ralloc_free(nir);
++                  return VK_SUCCESS;
++               }
++               nir_def *addr = emu_shared_slot_addr(
++                  &b, svar->offset_B, orig, orig_var->type);
++               if (addr == NULL) {
++                  ralloc_free(nir);
++                  return VK_SUCCESS;
++               }
++               nir_def *result;
++               if (intr->intrinsic == nir_intrinsic_deref_atomic) {
++                  result = nir_global_atomic(
++                     &b, intr->def.bit_size, addr, intr->src[1].ssa,
++                     .atomic_op = nir_intrinsic_atomic_op(intr));
++               } else {
++                  result = nir_global_atomic_swap(
++                     &b, intr->def.bit_size, addr, intr->src[1].ssa,
++                     intr->src[2].ssa,
++                     .atomic_op = nir_intrinsic_atomic_op(intr));
++               }
++               nir_def_replace(&intr->def, result);
++               break;
++            }
+             case nir_intrinsic_set_vertex_and_primitive_count:
+                nir_store_var(&b, vert_count_var, intr->src[0].ssa, 0x1);
+                nir_store_var(&b, prim_count_var, intr->src[1].ssa, 0x1);
+@@ -3052,6 +3395,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
++   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_shared, NULL);
 +   if (have_task_stage) {
 +      NIR_PASS(_, nir, nir_remove_dead_variables,
 +               nir_var_mem_task_payload, NULL);
@@ -369,7 +537,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +3290,8 @@
+@@ -3068,7 +3416,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -379,7 +547,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +3418,302 @@
+@@ -3195,6 +3544,302 @@
        }
     }
  
