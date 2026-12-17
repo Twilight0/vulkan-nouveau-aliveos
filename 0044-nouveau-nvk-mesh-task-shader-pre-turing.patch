@@ -40,6 +40,12 @@
 # thread execution, so cross-thread communication works when
 # producers precede consumers in thread order (the usual
 # thread-0-produces-then-barrier pattern).
+#
+# Lane-0 subgroup reads (read_first_invocation and
+# read_invocation with a constant lane 0) are supported by
+# capturing lane 0's value into a per-site scratch slot on the
+# lane-0 iteration of the serial loop and reading it back on
+# every lane; other subgroup ops still bail.
 # taskShader is advertised on MAXWELL_A+ (Turing keeps its
 # hardware path).  Unsupported shapes (subgroup ops in task or
 # mesh, task_payload atomic intrinsics, direct
@@ -217,12 +223,35 @@
  
     nir_foreach_function_impl(impl, mesh_nir) {
        nir_foreach_block(block, impl) {
-@@ -2718,12 +2827,76 @@
+@@ -2716,14 +2825,99 @@
+                continue;
+             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
              const char *name = nir_intrinsic_infos[intr->intrinsic].name;
++            /* Subgroup ops that read lane 0 (which executes first
++             * in the serial loop) are supported via a lane-0
++             * scratch capture in the rewrite; every other subgroup
++             * op would need values from lanes that have not run
++             * yet and bails.  Bool sources do not survive the
++             * global load/store round trip and also bail. */
++            if (strcmp(name, "read_first_invocation") == 0) {
++               if (intr->src[0].ssa->bit_size < 8)
++                  return VK_SUCCESS;
++               continue;
++            }
++            if (strcmp(name, "read_invocation") == 0) {
++               if (intr->src[0].ssa->bit_size < 8 ||
++                   !nir_src_is_zero(intr->src[1]))
++                  return VK_SUCCESS;
++               continue;
++            }
              if (strstr(name, "subgroup") || strstr(name, "shuffle") ||
                  strstr(name, "ballot") || strstr(name, "read_invocation") ||
 -                strstr(name, "quad") || strstr(name, "task_payload"))
-+                strstr(name, "quad") ||
++                strstr(name, "quad") || strstr(name, "reduce") ||
++                strstr(name, "_scan") || strstr(name, "elect") ||
++                strstr(name, "first_invocation") ||
++                strstr(name, "last_invocation") ||
++                strstr(name, "broadcast_first") ||
 +                strcmp(name, "load_task_payload") == 0 ||
 +                strcmp(name, "store_task_payload") == 0 ||
 +                strcmp(name, "task_payload_atomic") == 0 ||
@@ -295,7 +324,7 @@
     nir_shader *nir = nir_shader_clone(NULL, mesh_nir);
     if (nir == NULL)
        return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-@@ -2755,9 +2928,10 @@
+@@ -2755,9 +2949,10 @@
        pair->per_primitive = var->data.per_primitive;
        pair->is_indices =
           var->data.location == VARYING_SLOT_PRIMITIVE_INDICES;
@@ -308,7 +337,7 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2802,11 +2976,63 @@
+@@ -2802,11 +2997,63 @@
        }
        pair_count++;
     }
@@ -372,7 +401,7 @@
     nir_variable *tid_var =
        nir_local_variable_create(impl, glsl_uint_type(), "emu_tid");
     nir_variable *vert_count_var =
-@@ -2814,6 +3040,20 @@
+@@ -2814,6 +3061,20 @@
     nir_variable *prim_count_var =
        nir_local_variable_create(impl, glsl_uint_type(), "emu_prim_count");
  
@@ -393,7 +422,42 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2836,6 +3076,14 @@
+@@ -2827,6 +3088,34 @@
+             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+ 
+             switch (intr->intrinsic) {
++            case nir_intrinsic_read_first_invocation:
++            case nir_intrinsic_read_invocation: {
++               /* Lane 0 executes first in the serial loop: capture
++                * its value in a per-site scratch slot on the lane-0
++                * iteration and read it back on every lane. */
++               nir_def *value = intr->src[0].ssa;
++               unsigned site_size = align(
++                  value->num_components * (value->bit_size / 8), 16);
++               unsigned site_off =
++                  (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) +
++                  scratch_total_B;
++               scratch_total_B += site_size;
++               if (scratch_total_B >
++                   (have_task_stage ? 12 * 1024 : 32 * 1024)) {
++                  ralloc_free(nir);
++                  return VK_SUCCESS;
++               }
++               nir_def *addr = nir_iadd_imm(
++                  &b, nir_load_mesh_scratch_address(&b), site_off);
++               nir_push_if(&b, nir_ieq_imm(&b, nir_load_var(&b, tid_var), 0));
++               nir_store_global(&b, value, addr, .align_mul = 16);
++               nir_pop_if(&b, NULL);
++               nir_def *val = nir_load_global(
++                  &b, value->num_components, value->bit_size, addr,
++                  .align_mul = 16);
++               nir_def_replace(&intr->def, val);
++               break;
++            }
+             case nir_intrinsic_load_local_invocation_id:
+                nir_def_replace(&intr->def,
+                                emu_local_id_vec(&b, nir_load_var(&b, tid_var),
+@@ -2836,6 +3125,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -408,7 +472,7 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +3140,69 @@
+@@ -2892,10 +3189,69 @@
                       break;
                    }
                 }
@@ -482,7 +546,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2921,6 +3228,42 @@
+@@ -2921,6 +3277,42 @@
                 }
                 break;
              }
@@ -525,7 +589,7 @@
              case nir_intrinsic_set_vertex_and_primitive_count:
                 nir_store_var(&b, vert_count_var, intr->src[0].ssa, 0x1);
                 nir_store_var(&b, prim_count_var, intr->src[1].ssa, 0x1);
-@@ -3052,6 +3395,11 @@
+@@ -3052,6 +3444,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -537,7 +601,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +3416,8 @@
+@@ -3068,7 +3465,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -547,7 +611,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +3544,302 @@
+@@ -3195,6 +3593,302 @@
        }
     }
  
