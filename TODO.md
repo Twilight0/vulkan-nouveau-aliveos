@@ -208,7 +208,8 @@ This estimate is **not** verified — it needs the benchmark in §3.5.
 
 **Step 4 — [x] Dedupe TIC/TSC and SU uploads** (`fermi_tex` / `fermi_su` per-command-buffer cache in `nvk_cmd_buffer_emit_bound_tex()` / `nvk_cmd_buffer_emit_bound_su()`, covering both `nvk_cmd_draw.c` and `nvk_cmd_dispatch.c`).
 
-- [ ] **Step 4b — Deduplicate Compute `CB0`..`CB15` Bindings & Audit `WAIT_REF_COUNT(1)` / Barrier WFIs** (`nvk_cmd_dispatch.c`, `nvk_cmd_buffer.c`): cache `0x90c0` constant buffer bindings per compute slot (skipping unchanged `SET_CONSTANT_BUFFER_SELECTOR_A/B/C` + `BIND_CONSTANT_BUFFER`), and verify whether `WAIT_REF_COUNT(1)` after `END_GRID` is only needed on barriers or indirect dispatches.
+- [x] **Step 4b — Deduplicate Compute `CB0`..`CB15` Bindings & Audit `WAIT_REF_COUNT(1)` / Barrier WFIs** (`nvk_cmd_dispatch.c`, `nvk_cmd_buffer.c`): cache `0x90c0` constant buffer bindings per compute slot (skipping unchanged `SET_CONSTANT_BUFFER_SELECTOR_A/B/C` + `BIND_CONSTANT_BUFFER`), and verify whether `WAIT_REF_COUNT(1)` after `END_GRID` is only needed on barriers or indirect dispatches.
+  - CB dedupe implemented in `0036` (per-slot cache in `cmd->state.cs`, invalidated on graphics flush). The `WAIT_REF_COUNT(1)` audit half is unresolved: removing it needs Fermi hardware validation (hang/corruption risk), left unchanged deliberately.
 
 **Step 5 — Only then tune `SM20` instruction scheduling.** Latency hiding and
 dual-issue pairing matter only once the queue stops draining between
