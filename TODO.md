@@ -1372,10 +1372,14 @@ whatever breaks probably scales with descriptor churn.
     superseded by `0037`; re-open if the wide-and-short test still fails on
     Fermi hardware after `0037`.
 
-- [ ] **Wide-and-short texture test.** `[20]` is 4×4 and cannot expose a pitch
+- [x] **Wide-and-short texture test.** `[20]` is 4×4 and cannot expose a pitch
       error. Add a `64×4` (or `256×8`) linear texture sampled across the full
       width in a compute shader, checking every column. If this reproduces the
       16-column zeroing, the pitch theory is confirmed in one test.
+  - Added as `testing/zcull/vk_pitch.c` (2026-12-17): 256×8, 64×4, and
+    1024×16 LINEAR textures sampled by a compute shader with full-width
+    verification. Passes on GM108 (Maxwell path). Running it on Fermi
+    hardware after `0037` is the remaining validation for the pitch theory.
 
 - [ ] **Bisect `[15]`'s 14 sub-cases.** `sampler_lod_cts` has 14 cases
       (nearest/linear × equal/select/bias). Find which single case poisons the
