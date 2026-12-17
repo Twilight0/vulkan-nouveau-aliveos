@@ -636,14 +636,15 @@ int main(void)
         }
     }
 
-    /* Indirect mesh command buffers: two {x,y,z} commands and a
-     * count buffer. */
+    /* Indirect mesh command buffers: 2100 {x,y,z} commands
+     * (enough to cross the 1024-draw prepass chunk in the
+     * driver) and a count buffer. */
     VkBuffer indirect_buf, count_buf;
     void *indirect_map, *count_map;
     VkDeviceAddress indirect_addr, count_addr;
     {
         struct { VkBuffer *buf; void **map; VkDeviceSize size; } bufs[] = {
-            { &indirect_buf, &indirect_map, 2 * 12 },
+            { &indirect_buf, &indirect_map, 2100 * 12 },
             { &count_buf, &count_map, 4 },
         };
         for (unsigned i = 0; i < 2; i++) {
@@ -672,6 +673,9 @@ int main(void)
         uint32_t *cmds = indirect_map;
         cmds[0] = 1; cmds[1] = 1; cmds[2] = 1;
         cmds[3] = 2; cmds[4] = 1; cmds[5] = 1;
+        for (uint32_t i = 2; i < 2100; i++) {
+            cmds[i * 3] = 1; cmds[i * 3 + 1] = 1; cmds[i * 3 + 2] = 1;
+        }
         VkBufferDeviceAddressInfo bai = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
             .buffer = indirect_buf,
@@ -694,6 +698,8 @@ int main(void)
         { "indirect2 fixed=2", 1, 2 },
         { "indirectCount count=0", 2, 0 },
         { "indirectCount count=1", 2, 1 },
+        { "indirect2 fixed=2100", 1, 2100 },
+        { "indirectCount chunk1500/2100", 9, 1500 },
         { "task 1x1x1", 3, 1 },
         { "task 2x1x1", 3, 2 },
         { "task ssbo 1x1x1", 4, 1 },
@@ -728,6 +734,7 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind == 9 ? pipe :
                           cases[tc].kind >= 8 ? pipe7 :
                           cases[tc].kind >= 7 ? pipe6 :
                           cases[tc].kind >= 6 ? pipe5 :
@@ -737,10 +744,12 @@ int main(void)
         if (cases[tc].kind == 0) {
             draw_mesh(cmd, 1, 1, 1);
             draw_mesh(cmd, 2, 2, 1);
+        } else if (cases[tc].kind == 9) {
+            draw_mesh_indirect_count2(cmd, indirect_buf, 0, count_buf, 0, 2100, 12);
         } else if (cases[tc].kind >= 3) {
             draw_mesh(cmd, cases[tc].count, 1, 1);
         } else if (cases[tc].kind == 1) {
-            draw_mesh_indirect2(cmd, indirect_buf, 0, 2, 12);
+            draw_mesh_indirect2(cmd, indirect_buf, 0, cases[tc].count, 12);
         } else {
             draw_mesh_indirect_count2(cmd, indirect_buf, 0, count_buf, 0, 2, 12);
         }
