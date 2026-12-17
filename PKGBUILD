@@ -3,7 +3,7 @@
 pkgname=vulkan-nouveau-aliveos
 epoch=1
 pkgver=26.3.2
-pkgrel=31
+pkgrel=32
 pkgdesc="Open-source Vulkan driver for NVIDIA GPUs (AliveOS NVK / Fermi research fork)"
 url="https://github.com/Twilight0/vulkan-nouveau-aliveos"
 arch=('x86_64')
@@ -94,6 +94,7 @@ source=(
   "0033-nouveau-nak-prepass-reject-cycle-worse-orders.patch"
   "0034-nouveau-nak-cycles-stats-logging.patch"
   "0035-nouveau-nvk-flatten-uniform-ifs.patch"
+  "0036-nouveau-nvk-dedupe-fermi-compute-cb-bindings.patch"
 )
 
 # Rust crates required by Mesa NVK / NAK subprojects (Mesa 26.3.2)
@@ -173,6 +174,7 @@ sha256sums=('a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d'
             '32db9056fd13bc51d1d6a408faa7151d5dd26f5780b1785482861e08ec026024'
             '5d0aeda69dac52caa0f62360f7183db40d2a0339f42c256c6d62156b1743df99'
             'c275ef1d1d7ea7e27a6254e68205558eb62c7d27eac642e0afcd4478ea1773c8'
+            '506fe5cd067a1a2cd9c9f12a180420d76bf6506d212e977987b7fd7b52402430'
             'b8aa498d22c9bbaf482329839bc5620c46be275a19a812e9a22a2b07529a642a'
             '67914ab451f3bfd2e69e5e9d2ef3858484e7074d63f204fd166ec391b54de21d'
             'ed646292ffc8188ef8ea4d1e0e0150fb15a5c2e12ad9b8fc191ae7a8a7f3c4b9'
