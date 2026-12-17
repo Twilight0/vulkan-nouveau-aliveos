@@ -341,7 +341,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +3396,272 @@
+@@ -3195,6 +3396,284 @@
        }
     }
  
@@ -472,8 +472,20 @@
 +                           nir_def *value = intr->src[1].ssa;
 +                           if (mask !=
 +                               BITFIELD_MASK(value->num_components)) {
-+                              unsupported = true;
-+                              break;
++                              /* Partial payload write: merge with the current slot
++                               * contents so other components survive.  Concurrent
++                               * partial writes from different lanes without a barrier
++                               * remain racy, as with the original shared variable. */
++                              nir_def *old = nir_load_global(
++                                 &b, value->num_components, value->bit_size, addr,
++                                 .align_mul = 4);
++                              nir_def *comps[4];
++                              for (unsigned i = 0; i < value->num_components; i++) {
++                                 comps[i] = (mask & (1u << i)) ?
++                                    nir_channel(&b, value, i) : nir_channel(&b, old, i);
++                              }
++                              value = nir_vec(&b, comps, value->num_components);
++                              mask = BITFIELD_MASK(value->num_components);
 +                           }
 +                           nir_store_global(&b, value, addr,
 +                                            .align_mul = 4,

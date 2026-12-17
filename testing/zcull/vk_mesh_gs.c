@@ -17,6 +17,8 @@
 #include "vk_taskmesh_mesh-spv.h"
 #include "vk_taskmesh_task-spv.h"
 #include "vk_taskdesc_task-spv.h"
+#include "vk_meshpartial-spv.h"
+#include "vk_taskpartial-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -317,6 +319,53 @@ int main(void)
         }
     }
 
+    /* Partial-payload pipeline: lane 0 writes payload components
+     * x=42 and y=7 with separate component stores. */
+    VkPipeline pipe4;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_taskpartial_spv, vk_taskpartial_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshpartial_spv, vk_meshpartial_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        VkViewport vp = { 0, 0, W, H, 0, 1 };
+        VkRect2D sc = { { 0, 0 }, { W, H } };
+        VkPipelineViewportStateCreateInfo vci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc,
+        };
+        VkPipelineRasterizationStateCreateInfo rci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+            .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f,
+        };
+        VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+        VkPipelineColorBlendStateCreateInfo bci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1, .pAttachments = &cba,
+        };
+        VkGraphicsPipelineCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .stageCount = 3, .pStages = stages,
+            .pViewportState = &vci, .pRasterizationState = &rci,
+            .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo) {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+            .pColorBlendState = &bci, .layout = playout, .renderPass = rp,
+        };
+        VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe4);
+        if (r != VK_SUCCESS) {
+            printf("partial task+mesh pipeline create failed: %d\n", r);
+            return 1;
+        }
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -499,6 +548,7 @@ int main(void)
         { "task 1x1x1", 3, 1 },
         { "task 2x1x1", 3, 2 },
         { "task ssbo 1x1x1", 4, 1 },
+        { "task partial 1x1x1", 5, 1 },
     };
     int failures = 0;
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
@@ -526,6 +576,7 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 5 ? pipe4 :
                           cases[tc].kind >= 4 ? pipe3 :
                           cases[tc].kind >= 3 ? pipe2 : pipe);
         if (cases[tc].kind == 0) {
