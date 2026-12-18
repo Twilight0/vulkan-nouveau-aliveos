@@ -1,14 +1,15 @@
 # NVK: implement mesh shaders on pre-Turing hardware via GS
 # emulation.
 #
-# Maxwell has no mesh hardware path (the NVK mesh path is ISBE/SPH
-# on Turing+), so VK_EXT_mesh_shader was gated to TURING_A - and
-# creating a mesh pipeline on Maxwell segfaulted in
-# vk_create_graphics_pipeline (the vs-layer GS emulation call site
-# dereferenced a NULL input-assembly state, which mesh pipelines
-# do not have; fixed here by falling back to point-list topology).
+# The NVK mesh path (ISBE/SPH) targets Turing+, so pre-Turing
+# hardware has no mesh path and VK_EXT_mesh_shader was gated to
+# TURING_A - and creating a mesh pipeline on pre-Turing hardware
+# segfaulted in vk_create_graphics_pipeline (the vs-layer GS
+# emulation call site dereferenced a NULL input-assembly state,
+# which mesh pipelines do not have; fixed here by falling back to
+# point-list topology).
 #
-# On MAXWELL_A..MAXWELL_B, rewrite the mesh stage to a geometry
+# For MAXWELL_A..<TURING_A, rewrite the mesh stage to a geometry
 # shader at pipeline creation (same hook as the vs-layer GS
 # emulation): one GS invocation per mesh workgroup (points draw)
 # executes the mesh body serially over thread IDs, mesh outputs
@@ -20,15 +21,18 @@
 # address through a new mesh_scratch_addr root-table field +
 # load_mesh_scratch_address system value.  A dummy VS is injected
 # when the pipeline has none: VS-less GS DATA_ERRORs at the vertex
-# array trigger on this hardware.  GS rasterization flips Y on
-# this generation (verified with a plain GS pipeline), so emitted
+# array trigger on pre-Turing hardware.  GS rasterization flips
+# Y on pre-Turing hardware (verified with a plain GS pipeline), so
+# emitted
 # positions have Y negated to compensate.
 #
 # Scope: mesh-only pipelines (taskShader stays Turing-only), no
 # subgroup operations or user shared variables in the mesh body
 # (such pipelines are left untransformed and fail cleanly in the
 # driver compiler).  Indirect mesh draws are not emulated.
-# Advertise meshShader from MAXWELL_A.  No new driver logging.
+# Advertise meshShader from MAXWELL_A, keeping the emulation
+# gated to MAXWELL_A..<TURING_A in nvk_cmd_meta.c until Kepler
+# and Fermi have hardware validation.  No new driver logging.
 #
 --- a/src/compiler/nir/nir_intrinsics.py
 +++ b/src/compiler/nir/nir_intrinsics.py
@@ -596,7 +600,7 @@
 +               &b, glsl_get_vector_elements(lt),
 +               glsl_base_type_get_bit_size(glsl_get_base_type(lt)), addr);
 +            if (pair->is_position_struct) {
-+               /* GS rasterization on this hardware generation flips Y
++               /* Pre-Turing GS rasterization flips Y
 +                * (verified with a plain GS pipeline); compensate. */
 +               val = nir_vec4(&b, nir_channel(&b, val, 0),
 +                              nir_fneg(&b, nir_channel(&b, val, 1)),
@@ -714,7 +718,7 @@
 +      compile_info->stage_to_index[compile_info->stages[i].stage] = i;
 +
 +   /* The GS-without-VS configuration DATA_ERRORs at the vertex
-+    * array trigger on this hardware generation (verified with a
++    * array trigger on pre-Turing hardware (verified with a
 +    * plain VS-less GS pipeline), so inject a dummy VS when the
 +    * pipeline has none. */
 +   {

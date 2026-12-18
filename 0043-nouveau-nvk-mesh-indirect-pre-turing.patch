@@ -3,7 +3,7 @@
 #
 # CmdDrawMeshTasksIndirect2EXT / IndirectCount2EXT asserted on
 # Turing and emitted the Turing-only indirect mesh MME macros.
-# For emulated (GS) mesh pipelines on Maxwell, expand at record
+# For emulated (GS) mesh pipelines on pre-Turing hardware, expand at record
 # time instead: a cached compute prepass reads each indirect
 # command's group counts, writes a draw-parameter struct
 # {x*y*z, 1, 0, 0} to scratch (plus a 32-byte 0/1 flag slot per

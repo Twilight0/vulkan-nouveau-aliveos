@@ -1,11 +1,12 @@
-# NVK: implement task shaders on Maxwell via task-as-compute
-# dispatch (mesh-via-GS phase 3).
+# NVK: implement task shaders on pre-Turing hardware via
+# task-as-compute dispatch (mesh-via-GS phase 3).
 #
 # The task stage is rewritten to a COMPUTE stage at pipeline
 # creation, in its own partition at the end of the stage list so
 # it is never linked with the geometry stages (linking it there
 # corrupts GS output, and binding it as the compute shader at
-# graphics-bind time also breaks GS draws on GM108).  Payload
+# graphics-bind time also breaks GS draws on pre-Turing
+# hardware).  Payload
 # variables become per-task-workgroup slots in the mesh scratch
 # buffer; launch_mesh_workgroups becomes a lane-0 dims store
 # plus an atomic launched-total into the scratch header.  The
@@ -31,7 +32,7 @@
 #
 #
 # Mesh user shared variables are staged in the scratch staging
-# region (GS cannot use shared memory on this generation):
+# region (GS cannot use shared memory on pre-Turing hardware):
 # each variable gets a slot after the mesh output slots, loads
 # and stores are redirected to global accesses (partial vector
 # stores become read-modify-write), deref atomics become global
@@ -68,7 +69,8 @@
 # result (SSA taint through uses and local vars), and reduce/
 # scan folds are unrolled over capture arrays supporting
 # vector and 64-bit values plus cluster sizes.
-# taskShader is advertised on MAXWELL_A+ (Turing keeps its
+# taskShader is advertised on MAXWELL_A+ (gated to
+# MAXWELL_A..<TURING_A like meshShader; Turing keeps its
 # hardware path).  Unsupported shapes (subgroup ops in task or
 # mesh, task_payload atomic intrinsics, direct
 # load/store_task_payload intrinsics, partial payload writes,
@@ -215,7 +217,7 @@
 +}
 +
 +/* Scratch address of a mesh user shared variable access.  GS
-+ * cannot use shared variables on this generation (illegal in
++ * cannot use shared variables on pre-Turing hardware (illegal in
 + * GS, corrupts the SPH buffer), so each shared variable gets a
 + * slot in the staging region; the serial per-thread loop makes
 + * plain loads/stores (and barriers dropped) behave as if the
@@ -2735,7 +2737,7 @@
 +
 +/* Indirect form of nvk_cmd_dispatch_with_root_and_desc for the
 + * emulated task shader: grid dimensions are read from GPU
-+ * memory at indirect_addr (Fermi/Maxwell launch path). */
++ * memory at indirect_addr (pre-Kepler launch path). */
 +VkResult nvk_cmd_dispatch_indirect_with_root_and_desc(struct nvk_cmd_buffer *cmd,
 +                                         struct nvk_shader *shader,
 +                                         const struct nvk_descriptor_state *desc,
@@ -2831,7 +2833,7 @@
 +                                         uint64_t dst_addr,
 +                                         uint64_t src_addr, uint32_t size);
 +
-+/* Fermi/Maxwell form of nvk_cmd_dispatch_with_root_and_desc with
++/* Pre-Kepler form of nvk_cmd_dispatch_with_root_and_desc with
 + * the grid dimensions read from GPU memory (the first 12 bytes
 + * at indirect_addr, i.e. a VkDrawMeshTasksIndirectCommandEXT /
 + * VkDispatchIndirectCommand groupCount): the group count is
@@ -3296,7 +3298,7 @@
 +                * from the task scratch header (slot-0 dims and the
 +                * atomic total, the uniform-launch fallback: the
 +                * per-launch count is GPU-side only here).  The
-+                * count flag gates both the Fermi-path compute
++                * count flag gates both the pre-Kepler compute
 +                * launch and the GS draw. */
 +               struct nvk_cmd_mem *task_scratch_mem;
 +               result = nvk_cmd_buffer_alloc_mem(cmd, false, &task_scratch_mem);
