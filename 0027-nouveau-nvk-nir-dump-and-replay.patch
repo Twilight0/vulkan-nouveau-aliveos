@@ -1,0 +1,324 @@
+#
+# The dump header is read field by field so shaders dumped by the 32-bit
+# driver can be replayed, and NIR dumps are architecture-specific (nir_serialize
+# copies struct shader_info), so replay 32-bit dumps with a 32-bit build.
+diff -ruN a/src/nouveau/compiler/meson.build b/src/nouveau/compiler/meson.build
+--- a/src/nouveau/compiler/meson.build	2026-12-15 22:24:33.489118454 +0530
++++ b/src/nouveau/compiler/meson.build	2026-12-15 22:24:33.490655417 +0530
+@@ -170,3 +170,13 @@
+   include_directories : include_directories('.'),
+   link_with : _libnak,
+ )
++
++nak_replay = executable(
++  'nak-replay',
++  'nak_replay.c',
++  include_directories : [inc_include, inc_src, include_directories('.')],
++  dependencies : [idep_nak, idep_nir, idep_mesautil, idep_nvidia_headers],
++  c_args : [no_override_init_args],
++  c_args : [no_override_init_args],
++  gnu_symbol_visibility : 'hidden',
++)
+diff -ruN a/src/nouveau/compiler/nak_replay.c b/src/nouveau/compiler/nak_replay.c
+--- a/src/nouveau/compiler/nak_replay.c	1970-01-01 05:30:00.000000000 +0530
++++ b/src/nouveau/compiler/nak_replay.c	2026-12-15 22:24:33.491209191 +0530
+@@ -0,0 +1,182 @@
++/* Copyright © 2026 Collabora, Ltd.
++ * SPDX-License-Identifier: MIT
++ *
++ * Replay NIR dumps written by NVK's /tmp/nvk-dump-nir hook through NAK and
++ * print the resulting shader statistics.  Used to compare compiler changes
++ * on real application shaders without running the application.
++ *
++ *   nak-replay [-a <asm-dir>] <file.nirb>...
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "nak.h"
++#include "nir.h"
++#include "nir_serialize.h"
++#include "nv_device_info.h"
++#include "util/blob.h"
++#include "glsl_types.h"
++#include "util/ralloc.h"
++
++#define DUMP_MAGIC 0x4e494b52 /* "NKIR" */
++
++/* Keep in sync with nvk_shader.c. */
++struct nvk_nir_dump_header {
++   uint32_t magic;
++   uint32_t header_size;
++   uint32_t nir_size;
++   uint32_t stage;
++   uint32_t robust2_modes;
++   uint32_t data_base;
++   uint8_t has_task_shader;
++   uint8_t fs_key[4];
++   struct nv_device_info dev_info;
++};
++
++/* Normally provided by NVK.  The sample-location and sample-mask tables
++ * only matter for MSAA fragment shaders and the printf buffer is never
++ * read by the compiler itself, so zeroes are fine for replay. */
++const struct nak_constant_offset_info nak_const_offsets_base = { 0 };
++const struct nak_constant_offset_info nak_const_offsets_turing_graphics = { 0 };
++
++
++int
++main(int argc, char **argv)
++{
++   const char *asm_dir = NULL;
++   int argi = 1;
++
++   if (argc > argi + 1 && strcmp(argv[argi], "-a") == 0) {
++      asm_dir = argv[argi + 1];
++      argi += 2;
++   }
++   glsl_type_singleton_init_or_ref();
++
++   if (argi >= argc) {
++      fprintf(stderr, "usage: %s [-a <asm-dir>] <file.nirb>...\n", argv[0]);
++      return 2;
++   }
++
++   struct nak_compiler *nak = NULL;
++   uint64_t total_instrs = 0, total_cycles = 0;
++   unsigned total_spills = 0, shaders = 0;
++
++   for (; argi < argc; argi++) {
++      FILE *f = fopen(argv[argi], "rb");
++      if (f == NULL) {
++         perror(argv[argi]);
++         return 1;
++      }
++      fseek(f, 0, SEEK_END);
++      long size = ftell(f);
++      fseek(f, 0, SEEK_SET);
++      uint8_t *data = malloc(size);
++      if (data == NULL || fread(data, 1, size, f) != (size_t)size) {
++         fprintf(stderr, "%s: short read\n", argv[argi]);
++         return 1;
++      }
++      fclose(f);
++
++      /* Header layout, see nvk_dump_nir() in nvk_shader.c.  Dumps may come
++       * from a 32-bit process, where uint64_t has 4-byte alignment and
++       * struct nv_device_info is 4 bytes smaller than on the host, so the
++       * fixed fields are read one by one and the two device fields NAK uses
++       * are picked out by offset. */
++      uint32_t magic, header_size, nir_size, stage, robust2_modes, data_base;
++      uint8_t has_task_shader, fs_key[4];
++      const uint8_t *cur = data, *end = data + size;
++      struct nv_device_info dev_info;
++
++      #define RD(dst) do { \
++         if (cur + sizeof(dst) > end) { \
++            fprintf(stderr, "%s: truncated NVK NIR dump\n", argv[argi]); \
++            return 1; \
++         } \
++         memcpy(&(dst), cur, sizeof(dst)); \
++         cur += sizeof(dst); \
++      } while (0)
++      RD(magic);
++      RD(header_size);
++      RD(nir_size);
++      RD(stage);
++      RD(robust2_modes);
++      RD(data_base);
++      RD(has_task_shader);
++      RD(fs_key);
++      #undef RD
++      if (magic != DUMP_MAGIC || header_size < 24 ||
++          header_size > (uint32_t)size ||
++          nir_size != (uint32_t)(size - header_size)) {
++         fprintf(stderr, "%s: not an NVK NIR dump\n", argv[argi]);
++         return 1;
++      }
++
++      /* The device info is the last field of the header and starts right
++       * after the 32-byte fixed prefix (the same on 32- and 64-bit
++       * writers). */
++      const uint8_t *dev = data + 32;
++      memset(&dev_info, 0, sizeof(dev_info));
++      memcpy(&dev_info.sm, dev + offsetof(struct nv_device_info, sm),
++             sizeof(dev_info.sm));
++      memcpy(&dev_info.max_warps_per_mp,
++             dev + offsetof(struct nv_device_info, max_warps_per_mp),
++             sizeof(dev_info.max_warps_per_mp));
++
++      if (nak == NULL)
++         nak = nak_compiler_create(&dev_info);
++
++      cur = data + header_size;
++      void *mem_ctx = ralloc_context(NULL);
++      struct blob_reader reader;
++      blob_reader_init(&reader, cur, nir_size);
++      nir_shader *nir = nir_deserialize(mem_ctx, nak_nir_options(nak), &reader);
++      if (nir == NULL) {
++         fprintf(stderr, "%s: NIR deserialization failed\n", argv[argi]);
++         return 1;
++      }
++
++      struct nak_shader_bin *bin =
++         nak_compile_shader(nir, asm_dir != NULL, nak, robust2_modes,
++                            (const struct nak_fs_key *)fs_key,
++                            has_task_shader, data_base);
++      if (bin == NULL) {
++         fprintf(stderr, "%s: NAK compilation failed\n", argv[argi]);
++         return 1;
++      }
++
++      total_instrs += bin->info.num_instrs;
++      total_cycles += bin->info.num_static_cycles;
++      total_spills += bin->info.num_spills_to_mem;
++      shaders++;
++
++      printf("%s stage=%u instrs=%u gprs=%u cycles=%llu spills=%u warps=%u\n",
++             argv[argi], stage, bin->info.num_instrs, bin->info.num_gprs,
++             (unsigned long long)bin->info.num_static_cycles,
++             bin->info.num_spills_to_mem, bin->info.max_warps_per_sm);
++
++      if (asm_dir != NULL && bin->asm_str != NULL) {
++         char path[4096];
++         const char *base = strrchr(argv[argi], '/');
++         base = base ? base + 1 : argv[argi];
++         snprintf(path, sizeof(path), "%s/%s.asm", asm_dir, base);
++         FILE *out = fopen(path, "w");
++         if (out != NULL) {
++            fputs(bin->asm_str, out);
++            fclose(out);
++         }
++      }
++
++      nak_shader_bin_destroy(bin);
++      ralloc_free(mem_ctx);
++      free(data);
++   }
++
++   printf("TOTAL shaders=%u instrs=%llu cycles=%llu spills=%u\n", shaders,
++          (unsigned long long)total_instrs,
++          (unsigned long long)total_cycles, total_spills);
++
++   nak_compiler_destroy(nak);
++   return 0;
++}
+diff -ruN a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+--- a/src/nouveau/vulkan/nvk_shader.c	2026-12-15 22:24:33.486098568 +0530
++++ b/src/nouveau/vulkan/nvk_shader.c	2026-12-15 22:24:33.487638497 +0530
+@@ -6,6 +6,8 @@
+  * Copyright 2026 Valve Corporation
+  * SPDX-License-Identifier: MIT
+  */
++#include <sys/stat.h>
++
+ #include "nvk_shader.h"
+ 
+ #include "nvk_cmd_buffer.h"
+@@ -26,8 +28,10 @@
+ #include "nak.h"
+ #include "nir.h"
+ #include "nir_builder.h"
++#include "nir_serialize.h"
+ #include "compiler/spirv/nir_spirv.h"
+ 
++#include "util/blob.h"
+ #include "util/mesa-blake3.h"
+ #include "util/u_debug.h"
+ 
+@@ -559,6 +563,83 @@
+ }
+ #endif
+ 
++/* On-disk header for the NIR dumps written by nvk_dump_nir(); it is written
++ * and read with memcpy() so both sides agree on the layout. */
++struct nvk_nir_dump_header {
++   uint32_t magic;
++   uint32_t header_size;
++   uint32_t nir_size;
++   uint32_t stage;
++   uint32_t robust2_modes;
++   uint32_t data_base;
++   uint8_t has_task_shader;
++   uint8_t fs_key[4];
++   struct nv_device_info dev_info;
++};
++
++/* Debug aid: when /tmp/nvk-dump-nir exists, write the pre-NAK NIR of every
++ * compiled shader there so it can be replayed offline with nak-replay.
++ * Nothing is written unless the directory exists, and each shader is
++ * written once per process. */
++static void
++nvk_dump_nir(const struct nvk_physical_device *pdev, const nir_shader *nir,
++             nir_variable_mode robust2_modes,
++             const struct nak_fs_key *fs_key, bool has_task_shader,
++             uint32_t data_base)
++{
++   static bool checked, enabled;
++   static unsigned count;
++
++   if (unlikely(!checked)) {
++      struct stat st;
++      checked = true;
++      enabled = stat("/tmp/nvk-dump-nir", &st) == 0 && S_ISDIR(st.st_mode);
++   }
++   if (!enabled || count >= 4096)
++      return;
++   count++;
++
++   struct blob blob;
++   blob_init(&blob);
++   nir_serialize(&blob, nir, false);
++
++   struct nak_fs_key zero_key = { 0 };
++   if (fs_key == NULL)
++      fs_key = &zero_key;
++
++   struct nvk_nir_dump_header hdr;
++   memset(&hdr, 0, sizeof(hdr));
++   hdr.magic = 0x4e494b52; /* "NKIR" */
++   hdr.header_size = sizeof(hdr);
++   hdr.nir_size = blob.size;
++   hdr.stage = nir->info.stage;
++   hdr.robust2_modes = robust2_modes;
++   hdr.has_task_shader = has_task_shader;
++   hdr.data_base = data_base;
++   memcpy(&hdr.fs_key, fs_key, sizeof(hdr.fs_key));
++   memcpy(&hdr.dev_info, &pdev->info, sizeof(hdr.dev_info));
++
++   struct mesa_blake3 blake3;
++   _mesa_blake3_init(&blake3);
++   _mesa_blake3_update(&blake3, &hdr, sizeof(hdr));
++   _mesa_blake3_update(&blake3, blob.data, blob.size);
++   uint8_t hash[32];
++   _mesa_blake3_final(&blake3, hash);
++
++   char path[128];
++   snprintf(path, sizeof(path), "/tmp/nvk-dump-nir/%02x%02x%02x%02x%02x%02x%02x%02x.nirb",
++            hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]);
++
++   FILE *f = fopen(path, "wb");
++   if (f != NULL) {
++      fwrite(&hdr, 1, sizeof(hdr), f);
++      fwrite(blob.data, 1, blob.size, f);
++      fclose(f);
++   }
++
++   blob_finish(&blob);
++}
++
+ static VkResult
+ nvk_compile_nir(struct nvk_device *dev, nir_shader *nir,
+                 VkShaderCreateFlagsEXT shader_flags,
+@@ -594,6 +675,9 @@
+    const uint32_t nak_data_base =
+       has_shader_data ? data_offset : UINT32_MAX;
+ 
++   nvk_dump_nir(pdev, nir, robust2_modes, fs_key, has_task_shader,
++                 nak_data_base);
++
+    shader->nak = nak_compile_shader(nir, dump_asm, pdev->nak,
+                                     robust2_modes, fs_key, has_task_shader,
+                                     nak_data_base);

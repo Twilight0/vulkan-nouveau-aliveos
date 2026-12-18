@@ -4,6 +4,43 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [Unreleased] - 2026-12-16
+
+### Pre-Volta Uniform-If Reconvergence Elision and Jump Threading (`0023`)
+- `0023-nouveau-nak-elide-uniform-if-sync-and-thread-jumps.patch`: drops the `SSY`/`SYNC` reconvergence pair around an `if` whose arms NIR marks non-divergent, since a uniform condition never diverges. On Maxwell this removes the `SSY` instruction, the `NOP` NAK emits after every exec-latency op, and turns the arm-exit `SYNC` into a plain branch that the jump-threading pass can fold.
+- Runs NAK's existing jump-threading and fall-through pass on pre-Volta shaders too: the CFG rewriter learns about `Sync`/`Brk`/`Cont` edges, trivial-block threading skips non-`Bra` terminators, and the pass iterates to a fixed point and always performs fall-through conversion.
+
+### Post-RA GPR Copy Propagation (`0024`)
+- `0024-nouveau-nak-post-ra-mov-prop.patch`: adds `opt_mov_prop` after `lower_copy_swap`, which forwards scalar GPR copies and constant aliases within each basic block, drops self and no-op moves, and uses CFG liveness (including the implicit fragment and geometry output registers live at `Exit`) to delete moves whose destinations are dead.
+- Synthetic shaders on GM108, identical readback hashes: `vk-dense` 1257 -> 691 instructions, `vk-branch` 911 -> 485, `vk-dense2` 418 -> 258, `vk-loop` 157 -> 127.
+
+### Conservative Depth Hints for ZCULL Bounds (`0025`)
+- `0025-nouveau-nvk-zcull-conservative-depth-hints.patch`: backports upstream Mesa `6d4d60f1` ("nvk,nak: Use conservative depth hints for zcull", MR 46195). `layout(depth_less)` and `layout(depth_greater)` propagate from NIR through `nak_shader_info` into the `z_min_unbounded_enable` and `z_max_unbounded_enable` flags of `SET_ZCULL_BOUNDS`.
+- A fragment shader that writes `gl_FragDepth` with a known direction no longer marks both ZCULL bounds unbounded; only the bound it can actually move is.
+
+### Constant Copy CSE Before Scheduling (`0026`)
+- `0026-nouveau-nak-constant-copy-cse.patch`: `legalize()` gives every immediate that does not fit an instruction encoding its own copy. A shader that folds the same constant into many instructions presents the pre-RA list scheduler with hundreds of copies that it hoists to the top of the block, inflating the live register count and pushing the scheduler into its register-pressure mode. Identical unpredicated copies of an immediate within a block are merged so the scheduler sees one copy per constant.
+- Synthetic checks on GM108 (800x450, warm clocks), identical readback hashes: 500-FFMA dependent-chain shader 784 -> 999 FPS and 24 instead of 32 GPRs, `vk-dense` 263 -> 380 FPS, discard 8-layer 173 -> 238 FPS. A 24-light shader with few repeated constants is unchanged (1062 vs 1145 FPS is run-to-run noise at 32 GPRs).
+
+### NAK Pass Gating by Generation (`0031`)
+- `0031-nouveau-nak-gate-new-passes-by-sm.patch`: `opt_copy_cse`, `opt_mov_prop`, `opt_jump_thread` and `opt_crs` run only on Maxwell 1 and newer, where they were measured; Fermi and Kepler keep the pipeline they were tested with. Head-to-head over `vk-stress64`, `vk-dense`, `vk-loop` and `vk-gr-stress64`: identical hashes, medians within run-to-run noise.
+
+### ZCULL Maximum Region Width (`0030`)
+- `0030-nouveau-nvk-zcull-max-region-width.patch`: never programs a ZCULL region wider than 16384 pixels, the 14-bit register limit. Rounding a 16369..16384 pixel wide image up to the alignment asked for 16416 and the GM108 answered `DATA_ERROR INVALID_VALUE`; the image is covered exactly instead. Unclamped build faults at 16369/16384, clamped build clean with exact depth readback.
+
+### ZCULL Across Transfer-Written Depth (`0029`)
+- `0029-nouveau-nvk-zcull-transfer-invalidate.patch`: depth images with `TRANSFER_DST` usage (every queue family that can copy can also render here) now get a ZCULL plane, and every transfer into the depth aspect is followed by an internal `DONT_CARE` render pass that discards the stale summaries. Stencil x depth x ZCULL probe, 4 seeds, D32 model-checked and D24 hashed, with and without transfer writes: ZCULL on vs forced off identical, no mismatches; the build without it shows the stale-depth row.
+- Without this, DXVK-style depth buffers (`DEPTH_STENCIL_ATTACHMENT | TRANSFER_SRC | TRANSFER_DST`) never got ZCULL storage, so every region was emitted empty.
+
+### NIR Dump and Replay Tooling (`0027`)
+- `0027-nouveau-nvk-nir-dump-and-replay.patch`: adds a `nak-replay` build-tree executable that reads NIR dumps and runs them through NAK offline.
+- Debug aid in `nvk_shader.c`: when the directory `/tmp/nvk-dump-nir` exists, the pre-NAK NIR of every compiled shader is written there (checked once per process, at most 4096 shaders). The dump header is read field by field so dumps from the 32-bit driver can be replayed, and NIR dumps are architecture-specific, so replay 32-bit dumps with a 32-bit build.
+
+### Packaging
+- `pkgrel` bumps `1:26.3.2-1` -> `1:26.3.2-9` across 8 commits, each adding its patch to `source` and `sha256sums`.
+
+---
+
 ## [1:26.3.2-6] - 2026-12-15
 
 ### Pre-Turing Vertex UBO Constant-Bank Promotion (`0022`)

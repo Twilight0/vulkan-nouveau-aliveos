@@ -6,6 +6,22 @@ Designed as a standalone companion to [`mesa-aliveos`](https://github.com/Twilig
 
 ## What Is Implemented
 
+- **NAK Pass Gating by Generation (`0031`):**
+  - Runs the newer NAK passes only on Maxwell 1 and newer, where they were measured; Fermi and Kepler keep their tested pipeline.
+- **ZCULL Maximum Region Width (`0030`):**
+  - Clamps the programmed ZCULL region to 16384 pixels wide so very wide depth images no longer ask the hardware for 16416 and trip `INVALID_VALUE`.
+- **ZCULL Across Transfer Writes (`0029`):**
+  - Depth images with transfer-destination usage get a ZCULL plane, and transfers into depth are followed by an internal pass that discards stale summaries, so later passes no longer cull against gone depth values.
+- **NIR Dump and Replay (`0027`):**
+  - Adds a `nak-replay` build-tree executable that runs dumped NIR shaders through NAK offline, and a debug aid that writes each compiled shader's pre-NAK NIR to `/tmp/nvk-dump-nir` when that directory exists.
+- **Constant Copy CSE (`0026`):**
+  - Merges identical immediate copies within a block before the pre-RA list scheduler runs, so it no longer hoists hundreds of copies, inflates live registers and serializes independent dependence chains.
+- **Conservative Depth Hints for ZCULL (`0025`):**
+  - Backports upstream Mesa `6d4d60f1` (MR 46195): `layout(depth_less)` and `layout(depth_greater)` now reach `SET_ZCULL_BOUNDS`, so a depth-writing shader only unbounds the ZCULL bound it can actually move.
+- **Post-RA Copy Propagation (`0024`):**
+  - Adds `opt_mov_prop` after `lower_copy_swap`: forwards scalar GPR copies and constant aliases within each block, drops no-op moves, and deletes moves whose destinations are dead across the CFG.
+- **Uniform-If Reconvergence Elision (`0023`):**
+  - Drops the pre-Volta `SSY`/`SYNC` pair around an `if` whose arms NIR marks non-divergent, and runs NAK's jump-threading and fall-through pass on pre-Volta shaders as well.
 - **NAK `SM20`/`SM21` Shader Emission (`0001`):**
   - Fermi `SM20`/`SM21` instruction encoding (`encode_sm20_shader`), 8-instruction 64-byte block packing without Kepler software scheduling words, and `SM20` legalization/lowering fixes.
 - **Vertex UBO Constant-Bank Promotion (`0022`):**

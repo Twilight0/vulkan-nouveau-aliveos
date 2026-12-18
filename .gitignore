@@ -12,3 +12,12 @@ testing/wineprefix/
 *.log
 shadercache.bin
 testing/*.dxvk-cache
+testing/zcull/vk_stencil_zcull
+testing/zcull/vk_s8copy
+testing/zcull/vk_zwide
+testing/zcull/no_zcull.so
+testing/zcull/*.spv
+testing/zcull/szc-spv.h
+testing/zcull/vk_gamefill
+testing/zcull/vk-gamefill-spv.h
+testing/zcull/results/

@@ -3,7 +3,7 @@
 pkgname=vulkan-nouveau-aliveos
 epoch=1
 pkgver=26.3.2
-pkgrel=1
+pkgrel=58
 pkgdesc="Open-source Vulkan driver for NVIDIA GPUs (AliveOS NVK / Fermi research fork)"
 url="https://github.com/Twilight0/vulkan-nouveau-aliveos"
 arch=('x86_64')
@@ -82,6 +82,27 @@ source=(
   "0020-nouveau-nvk-nak-vectorize-bounded-ubo-loads.patch"
   "0021-nouveau-nvk-page-align-image-va.patch"
   "0022-nouveau-nvk-cbuf-promote-vertex-ubo.patch"
+  "0023-nouveau-nak-elide-uniform-if-sync-and-thread-jumps.patch"
+  "0024-nouveau-nak-post-ra-mov-prop.patch"
+  "0025-nouveau-nvk-zcull-conservative-depth-hints.patch"
+  "0026-nouveau-nak-constant-copy-cse.patch"
+  "0027-nouveau-nvk-nir-dump-and-replay.patch"
+  "0029-nouveau-nvk-zcull-transfer-invalidate.patch"
+  "0030-nouveau-nvk-zcull-max-region-width.patch"
+  "0031-nouveau-nak-gate-new-passes-by-sm.patch"
+  "0032-nouveau-nvk-enable-vulkan-1.4-maxwell-host-image-copy.patch"
+  "0033-nouveau-nak-prepass-reject-cycle-worse-orders.patch"
+  "0034-nouveau-nak-cycles-stats-logging.patch"
+  "0035-nouveau-nvk-flatten-uniform-ifs.patch"
+  "0036-nouveau-nvk-dedupe-fermi-compute-cb-bindings.patch"
+  "0037-nouveau-nvk-fermi-tex-cache-flush-invalidate.patch"
+  "0038-nouveau-nvk-conservative-raster-gs-emulation.patch"
+  "0039-nouveau-nvk-draw-indirect-count-pre-turing.patch"
+  "0040-nouveau-nvk-cooperative-matrix-maxwell.patch"
+  "0041-nouveau-nvk-dgc-multi-draw-indirect-count-pre-turing.patch"
+  "0042-nouveau-nvk-mesh-via-gs-maxwell.patch"
+  "0043-nouveau-nvk-mesh-indirect-pre-turing.patch"
+  "0044-nouveau-nvk-mesh-task-shader-pre-turing.patch"
 )
 
 # Rust crates required by Mesa NVK / NAK subprojects (Mesa 26.3.2)
@@ -145,10 +166,31 @@ sha256sums=('a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d'
             '8d74f0d7d5a404e0d648c4ca43a1aae974c8d8f51a3be06c25eced28d8c97583'
             'a23e2fd464beeb8f0173d2116a50f45648ef8639c5548a45271110c9000e3e66'
             '10a5a6a74480f612be1aa1e07363f2d756a0b2ee65944cfa40f55bc082b6618e'
-            '01cfe9b0a557ff6e22e8a15fc498923c7c7ed4f7364f1ba0c1ec1da111a75a9e'
+            '395b7ce9ebd4eb069ee2a96f6dc515d596eef5d9eb1b2a9047b5de53002e603d'
             '4505583cd1965c53c07a0f10ba4155f009dc1ace3db5f52edc896525ef905139'
             '375c05e4e1532f43ffef41fb94f2fa989de40793e37909fca92291b4ba4ac118'
             'f80f2f3bb9eced267694b1a4bb5ba7d7ca3913aa8fac1fe99a7aa8c4e458e597'
+            '17d35a8d516bd7faa0d8fd3e6103c9ad5631090066ecc765b66af0a4e4b01a84'
+            '40ceba8ec202c8aae207b49fac03fe98c6f2b11f215e298d325379d6b02d1ce1'
+            '35cd1b3301a69185384104f2421c093deae7b60838ace2c0ba32a1d774a53e34'
+            '398769de4b7564ca7f5ef108f6d6c9ef071e1478a006f5174ce68a664a5ef631'
+            '56e5034531d4cbad0e45d8aa6a46edf34d1fe8ec2e373d908d01c63556f700e1'
+            'b5000563b847e567fbbbac36cb5338708fb90f2897484542687cc4270a63795b'
+            '7f41a92a11bd66e34ee2d451acd14978af40b80b9765997ae54a145d78a25747'
+            '932a4faf35ffe8c69be6acf75341aea286049ea4103345ccb185fc2afa986183'
+            '7367ae562140bcdc9f498c892b8da9d774ce02b99eca8342a0a87f2036ef906c'
+            '32db9056fd13bc51d1d6a408faa7151d5dd26f5780b1785482861e08ec026024'
+            '5d0aeda69dac52caa0f62360f7183db40d2a0339f42c256c6d62156b1743df99'
+            'c275ef1d1d7ea7e27a6254e68205558eb62c7d27eac642e0afcd4478ea1773c8'
+            '9a5094b663bc31b35fcf07faf0e50408fccd67917e6a127f55594b5e9b44453c'
+            '5b0f59fcba1a262c81736f5228562d1dbfde8b4b68cf5d938d91400aca4536dc'
+            '4193d08c4ab245ba81c3f77b914906ff5ebc0a8b1f10b3667009a937f6a39012'
+            '5e89c4ed9dd52264b508ff1495fb271b76247ed1d7cfc38ead4d03ee3f0e9496'
+            'd3d19c84d7de350c6bd73d335ebb113efe5715618dc1d33b2b9c1663118acc97'
+            'baaf88eebc1fb4156d413bd989eb6bd0a62347f41168845c4b6d07beae24e2c0'
+            '147ed02135c4db04cac6d9468a8921818f37c9b949d823e8f1347f5651cb97ae'
+            '8866f61a0c530804ca64c1368eb0995a4c4c6936669fa6dc6e66729a113eb822'
+            '7bec43a072429c258639cec112b6643c1e3ad4b63de34cade37c6942bda10a6f'
             'b8aa498d22c9bbaf482329839bc5620c46be275a19a812e9a22a2b07529a642a'
             '67914ab451f3bfd2e69e5e9d2ef3858484e7074d63f204fd166ec391b54de21d'
             'ed646292ffc8188ef8ea4d1e0e0150fb15a5c2e12ad9b8fc191ae7a8a7f3c4b9'
