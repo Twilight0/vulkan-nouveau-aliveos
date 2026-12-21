@@ -4106,6 +4106,18 @@ int main(void)
     VkPhysicalDevice *devs = calloc(count, sizeof(*devs));
     VK_CHECK(vkEnumeratePhysicalDevices(ctx.instance, &count, devs));
     ctx.phys = devs[0];
+    int best_score = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(devs[i], &p);
+        int score = 0;
+        if (p.vendorID == 0x10de)
+            score = strstr(p.deviceName, "NVK") ? 3 : 2;
+        if (score > best_score) {
+            best_score = score;
+            ctx.phys = devs[i];
+        }
+    }
     free(devs);
 
     VkPhysicalDeviceProperties props;
