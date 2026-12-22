@@ -57,6 +57,7 @@
 #include "vk_meshchain6-spv.h"
 #include "vk_meshint8-spv.h"
 #include "vk_meshfirstchain-spv.h"
+#include "vk_meshloopchain-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -1579,29 +1580,6 @@ int main(void)
         }
     }
     {
-        /* Chains deeper than depth 2 bail cleanly (SM50 pass-loop
-         * miscompute at depth >= 3, verified empirically). */
-        VkShaderModule mesh_mod = make_mod(dev, vk_meshchain6_spv, vk_meshchain6_spv_len);
-        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
-        VkPipelineShaderStageCreateInfo stages[2] = {
-            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
-            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
-        };
-        VkPipeline bad_pipe;
-        VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
-                                          &bad_pipe);
-        printf("mesh chained6 depth bail: create=%d\n", r);
-        if (r == VK_SUCCESS) {
-            printf("  -> FAIL (pipeline created)\n");
-            failures++;
-            vkDestroyPipeline(dev, bad_pipe, NULL);
-        } else {
-            printf("  -> OK\n");
-        }
-    }
-    {
         /* Sub-32-bit capture sources bail cleanly instead of
          * trapping on byte-stride capture slots. */
         VkShaderModule mesh_mod = make_mod(dev, vk_meshint8_spv, vk_meshint8_spv_len);
@@ -1616,6 +1594,51 @@ int main(void)
         VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
                                           &bad_pipe);
         printf("mesh int8 capture bail: create=%d\n", r);
+        if (r == VK_SUCCESS) {
+            printf("  -> FAIL (pipeline created)\n");
+            failures++;
+            vkDestroyPipeline(dev, bad_pipe, NULL);
+        } else {
+            printf("  -> OK\n");
+        }
+    }
+    {
+        /* Loop-carried chained capture bails cleanly. */
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshloopchain_spv, vk_meshloopchain_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        VkPipeline bad_pipe;
+        VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
+                                          &bad_pipe);
+        printf("mesh loopchain depth bail: create=%d\n", r);
+        if (r == VK_SUCCESS) {
+            printf("  -> FAIL (pipeline created)\n");
+            failures++;
+            vkDestroyPipeline(dev, bad_pipe, NULL);
+        } else {
+            printf("  -> OK\n");
+        }
+    }
+    {
+        /* Chains deeper than depth 2 bail cleanly (SM50 pass-loop
+         * miscompute at depth >= 3, verified empirically). */
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshchain6_spv, vk_meshchain6_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        VkPipeline bad_pipe;
+        VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
+                                          &bad_pipe);
+        printf("mesh chained6 depth bail: create=%d\n", r);
         if (r == VK_SUCCESS) {
             printf("  -> FAIL (pipeline created)\n");
             failures++;
