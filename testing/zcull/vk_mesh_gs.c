@@ -59,6 +59,7 @@
 #include "vk_meshfirstchain-spv.h"
 #include "vk_mesh2046-spv.h"
 #include "vk_mesh1only-spv.h"
+#include "vk_meshint8red-spv.h"
 #include "vk_meshloopchain-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -1401,6 +1402,20 @@ int main(void)
         pipe39 = make_test_pipe(dev, rp, playout, stages, 3);
     }
 
+    /* Mesh-only pipeline with int8 subgroup reduce capture. */
+    VkPipeline pipe40;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshint8red_spv, vk_meshint8red_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe40 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1626,6 +1641,7 @@ int main(void)
         { "mesh firstchain capture 1x1x1", 39, 1 },
         { "mesh chained6 capture 1x1x1", 40, 1 },
         { "mesh int8 chained capture 1x1x1", 40, 1 },
+        { "mesh int8 reduce capture 1x1x1", 43, 1 },
         { "task 2048 launches uniform", 3, 2048 },
     };
     int failures = 0;
@@ -1700,6 +1716,7 @@ int main(void)
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           cases[tc].kind >= 40 ? pipe37 :
+                          cases[tc].kind >= 43 ? pipe40 :
                           cases[tc].kind >= 42 ? pipe39 :
                           cases[tc].kind >= 41 ? pipe38 :
                           cases[tc].kind >= 40 ? pipe34 :
