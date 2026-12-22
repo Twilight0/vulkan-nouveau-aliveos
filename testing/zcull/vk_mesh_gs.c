@@ -40,6 +40,10 @@
 #include "vk_meshpayloadpartial-spv.h"
 #include "vk_meshbudget-spv.h"
 #include "vk_taskatomic-spv.h"
+#include "vk_meshpayatom-spv.h"
+#include "vk_task128-spv.h"
+#include "vk_mesh128-spv.h"
+#include "vk_meshpsiz-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -1133,6 +1137,58 @@ int main(void)
         pipe23 = make_test_pipe(dev, rp, playout, stages, 3);
     }
 
+    /* Mesh-side task payload atomic: lane 0 atomicAdds 8 to
+     * payload 42, the triangle checks for 50. */
+    VkPipeline pipe24;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_taskmesh_task_spv, vk_taskmesh_task_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshpayatom_spv, vk_meshpayatom_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe24 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
+    /* 128 task launches (>127 per-launch cap): task writes
+     * payload = WorkGroupID, mesh raises the triangle only
+     * for launch 127. */
+    VkPipeline pipe25;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_task128_spv, vk_task128_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_mesh128_spv, vk_mesh128_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe25 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
+    /* Mesh-only pipeline with a gl_PerVertex struct carrying
+     * gl_PointSize next to gl_Position. */
+    VkPipeline pipe26;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshpsiz_spv, vk_meshpsiz_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe26 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1343,6 +1399,9 @@ int main(void)
         { "task payload partial 1x1x1", 25, 1 },
         { "mesh budget 16K shared 1x1x1", 26, 1 },
         { "task payload atomic 1x1x1", 27, 1 },
+        { "mesh payload atomic 1x1x1", 28, 1 },
+        { "task 128 launches 127only", 29, 128 },
+        { "mesh pointsize struct 1x1x1", 30, 1 },
     };
     int failures = 0;
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
@@ -1370,6 +1429,9 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 30 ? pipe26 :
+                          cases[tc].kind >= 29 ? pipe25 :
+                          cases[tc].kind >= 28 ? pipe24 :
                           cases[tc].kind >= 27 ? pipe23 :
                           cases[tc].kind >= 26 ? pipe22 :
                           cases[tc].kind >= 25 ? pipe21 :

@@ -93,14 +93,20 @@
 # once per phase.
 #
 # Mesh scratch is a dedicated 128K cmd-pool allocation sized via
-# nvk_cmd_buffer_alloc_mem_size: header/dims/params 4K, payload
-# slots 48K, and a 60K staging budget covering the advertised
-# maxMeshOutputMemorySize (32K) plus maxMeshSharedMemorySize
-# (28K).  Per-variable arrays on both the mesh and task sides are
+# nvk_cmd_buffer_alloc_mem_size: 16K header (dims slots at +16
+# and param structs at +8192, 511 per-launch draws), payload
+# slots 48K at +16384, and a 60K staging budget covering the
+# advertised maxMeshOutputMemorySize (32K) plus
+# maxMeshSharedMemorySize (28K).  Per-variable arrays on both the mesh and task sides are
 # sized from NIR counts instead of fixed caps; task payload
 # deref atomics are redirected to scratch global atomics.
 # Scratch accesses claim 4-byte alignment so array/component
 # offsets cannot fault.
+#
+# Mesh-side task payload atomics redirect to the owning
+# launch's scratch slot (capture combinations bail in the
+# pre-scan), and per-vertex structs may carry a gl_PointSize
+# float field emitted to its own GS output.
 #
 # taskShader is advertised on MAXWELL_A+ (gated to
 # MAXWELL_A..<TURING_A like meshShader; Turing keeps its
@@ -144,7 +150,11 @@
     ops->cmd_bind_shaders(cmd_buffer, stage_count, stages, shaders);
  
     if (gfx_pipeline != NULL) {
-@@ -2523,6 +2535,8 @@
+@@ -2520,9 +2532,12 @@
+    unsigned slot_offset_B; /* offset into the scratch buffer */
+    unsigned elem_stride_B;
+    unsigned member_offset_B; /* for position structs, else 0 */
++   const struct glsl_type *emit_type; /* struct field to emit, or NULL */
     bool per_primitive;
     bool is_indices;
     bool is_position_struct;
@@ -153,7 +163,7 @@
  };
  
  /* Packed size/alignment approximations (std430-style) used only for
-@@ -2606,6 +2620,10 @@
+@@ -2606,6 +2621,10 @@
                           nir_imul_imm(b, nir_u2u64(b, f->arr.index.ssa),
                                        stride));
           cur_type = elem;
@@ -164,28 +174,28 @@
        } else if (f->deref_type == nir_deref_type_struct) {
           addr = nir_iadd_imm(b, addr,
                               emu_struct_field_offset_B(cur_type,
-@@ -2640,6 +2658,603 @@
+@@ -2640,6 +2659,603 @@
     return nir_vec3(b, x, y, z);
  }
  
 +/* Emulated task+mesh scratch layout (single cmd-pool allocation,
 + * NVK_MESH_SCRATCH_SIZE = 128K in nvk_cmd_draw.c):
-+ * [0..16) atomic launched-workgroup total, [16..2048) per-task-
-+ * workgroup launch dims slots (16B each), [2048..4096) per-launch
-+ * draw parameter structs, [4096..53248) payload slots (one per
-+ * task workgroup), [53248..126976) mesh staging slots (mesh
++ * [0..16) atomic launched-workgroup total, [16..8192) per-task-
++ * workgroup launch dims slots (16B each), [8192..16384) per-launch
++ * draw parameter structs, [16384..65536) payload slots (one per
++ * task workgroup), [65536..126976) mesh staging slots (mesh
 + * outputs + mesh-local user shared vars).  The 60K staging budget
 + * covers the advertised maxMeshOutputMemorySize (32K) plus
 + * maxMeshSharedMemorySize (28K). */
 +#define EMU_SCRATCH_DIMS_OFF 16u
-+#define EMU_SCRATCH_PAYLOAD_OFF 4096u
++#define EMU_SCRATCH_PAYLOAD_OFF 16384u
 +#define EMU_SCRATCH_PAYLOAD_CAP_B (48u * 1024u)
 +#define EMU_SCRATCH_STAGING_OFF (EMU_SCRATCH_PAYLOAD_OFF + EMU_SCRATCH_PAYLOAD_CAP_B)
 +#define EMU_SCRATCH_STAGING_BUDGET_B (60u * 1024u)
-+/* Per-launch param structs live at +2048 (16 B each); dims slots
-+ * at +16 (16 B each) therefore fit 127 launches before the two
-+ * regions meet at +2048. */
-+#define EMU_SCRATCH_PARAM_OFF 2048u
++/* Per-launch param structs live at +8192 (16 B each); dims slots
++ * at +16 (16 B each) therefore fit 511 launches before the two
++ * regions meet at +8192/+16384. */
++#define EMU_SCRATCH_PARAM_OFF 8192u
 +
 +static nir_def *
 +emu_scratch_addr_from_base(nir_builder *b, nir_def *addr,
@@ -768,7 +778,7 @@
  static VkResult
  vk_graphics_pipeline_emulate_mesh_with_gs(
     struct vk_device *device,
-@@ -2651,9 +3266,10 @@
+@@ -2651,9 +3267,10 @@
        return VK_SUCCESS;
  
     int mesh_idx = -1;
@@ -780,7 +790,7 @@
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
     }
-@@ -2704,60 +3320,303 @@
+@@ -2704,60 +3321,317 @@
         nir_instr_type_phi)
        return VK_SUCCESS;
  
@@ -916,6 +926,19 @@
 +            if (!strcmp(name, "deref_atomic") ||
 +                !strcmp(name, "deref_atomic_swap")) {
 +               nir_atomic_op aop = nir_intrinsic_atomic_op(intr);
++               nir_deref_instr *orig =
++                  nir_src_as_deref(intr->src[0]);
++               nir_variable *orig_var = orig ?
++                  nir_deref_instr_get_variable(orig) : NULL;
++               /* Payload atomics execute on scratch slots and are
++                * suppressed in the capture pass; results feeding
++                * conditions would diverge between passes, so
++                * combinations with capture ops bail. */
++               if (orig_var &&
++                   orig_var->data.mode == nir_var_mem_task_payload) {
++                  ralloc_free(shared_vars);
++                  return VK_SUCCESS;
++               }
 +               if (aop == nir_atomic_op_fadd ||
 +                   aop == nir_atomic_op_fmin || aop == nir_atomic_op_fmax) {
 +                  ralloc_free(shared_vars);
@@ -1070,6 +1093,7 @@
 -   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
 -      if (mesh_out_count < ARRAY_SIZE(mesh_out_vars))
 -         mesh_out_vars[mesh_out_count++] = var;
+-   }
 +   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out)
 +      mesh_out_count++;
 +   nir_variable **mesh_out_vars =
@@ -1082,9 +1106,10 @@
 +      nir_variable *tp;
 +      nir_foreach_variable_with_modes(tp, nir, nir_var_mem_task_payload)
 +         mesh_payload_count++;
-    }
++   }
++   /* Extra room for second pairs (gl_PointSize struct fields). */
 +   pairs = ralloc_array(nir, struct emu_mesh_pair,
-+                        MAX2(mesh_out_count + mesh_payload_count, 1u));
++                        MAX2(2 * mesh_out_count + mesh_payload_count, 1u));
     for (unsigned out_i = 0; out_i < mesh_out_count; out_i++) {
        var = mesh_out_vars[out_i];
 -      if (pair_count >= ARRAY_SIZE(pairs)) {
@@ -1106,7 +1131,55 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2802,18 +3661,189 @@
+@@ -2778,8 +3652,23 @@
+       pair->elem_stride_B = align(emu_type_size_B(elem),
+                                   emu_type_align_B(elem));
+       if (glsl_type_is_struct(elem)) {
+-         /* Only bare gl_Position per-vertex structs in phase 1. */
+-         if (pair->per_primitive || glsl_get_length(elem) != 1 ||
++         /* Per-vertex structs: bare gl_Position, optionally with
++          * a gl_PointSize float field (second pair entry whose
++          * emit reads the field offset; stores already land
++          * there via the deref walk). */
++         unsigned nfields = glsl_get_length(elem);
++         bool have_psiz = false;
++         if (nfields == 2) {
++            const struct glsl_struct_field *fd =
++               glsl_get_struct_field_data(elem, 1);
++            const struct glsl_type *ft = glsl_get_struct_field(elem, 1);
++            have_psiz = fd->name && strcmp(fd->name, "gl_PointSize") == 0 &&
++                        glsl_type_is_scalar(ft) &&
++                        glsl_get_base_type(ft) == GLSL_TYPE_FLOAT &&
++                        glsl_get_bit_size(ft) == 32;
++         }
++         if (pair->per_primitive || nfields < 1 || nfields > 2 ||
++             (nfields == 2 && !have_psiz) ||
+              !glsl_type_is_vector(glsl_get_struct_field(elem, 0)) ||
+              glsl_get_vector_elements(glsl_get_struct_field(elem, 0)) != 4) {
+             ralloc_free(nir);
+@@ -2792,6 +3681,21 @@
+          pos_var->data.location = VARYING_SLOT_POS;
+          pos_var->data.driver_location = VARYING_SLOT_POS;
+          pair->gs_var = pos_var;
++         if (have_psiz) {
++            struct emu_mesh_pair *p2 = &pairs[pair_count + 1];
++            memset(p2, 0, sizeof(*p2));
++            p2->mesh_var = var;
++            p2->slot_offset_B = pair->slot_offset_B;
++            p2->elem_stride_B = pair->elem_stride_B;
++            p2->member_offset_B = emu_struct_field_offset_B(elem, 1);
++            p2->emit_type = glsl_get_struct_field(elem, 1);
++            nir_variable *psiz_var = nir_variable_create(
++               nir, nir_var_shader_out, p2->emit_type, "gl_PointSize");
++            psiz_var->data.location = VARYING_SLOT_PSIZ;
++            psiz_var->data.driver_location = VARYING_SLOT_PSIZ;
++            p2->gs_var = psiz_var;
++            pair_count++;
++         }
+       } else {
+          nir_variable *gs_var = nir_variable_create(nir, nir_var_shader_out,
+                                                     elem, var->name);
+@@ -2802,18 +3706,189 @@
        }
        pair_count++;
     }
@@ -1296,7 +1369,7 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2827,6 +3857,473 @@
+@@ -2827,6 +3902,473 @@
              nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
  
              switch (intr->intrinsic) {
@@ -1770,7 +1843,7 @@
              case nir_intrinsic_load_local_invocation_id:
                 nir_def_replace(&intr->def,
                                 emu_local_id_vec(&b, nir_load_var(&b, tid_var),
-@@ -2836,6 +4333,14 @@
+@@ -2836,6 +4378,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -1785,7 +1858,7 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +4397,376 @@
+@@ -2892,10 +4442,376 @@
                       break;
                    }
                 }
@@ -2166,7 +2239,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2903,13 +4774,37 @@
+@@ -2903,13 +4819,37 @@
                 if (is_store) {
                    unsigned mask = nir_intrinsic_write_mask(intr);
                    nir_def *value = intr->src[1].ssa;
@@ -2194,12 +2267,12 @@
 +                     value = value->num_components == 1 ? comps[0] :
 +                              nir_vec(&b, comps, value->num_components);
 +                     partial = true;
-                   }
--                  nir_store_global(&b, value, addr);
++                  }
 +                  if (capture_needed) {
 +                     nir_push_if(&b, nir_ieq_imm(
 +                        &b, nir_load_var(&b, capture_var), 0));
-+                  }
+                   }
+-                  nir_store_global(&b, value, addr);
 +                  if (partial)
 +                     nir_store_global(&b, value, addr, .align_mul = 4);
 +                  else
@@ -2209,7 +2282,7 @@
                    nir_instr_remove(&intr->instr);
                 } else {
                    const struct glsl_type *t = orig->type;
-@@ -2921,12 +4816,212 @@
+@@ -2921,12 +4861,263 @@
                 }
                 break;
              }
@@ -2218,6 +2291,57 @@
 +               nir_deref_instr *orig = nir_src_as_deref(intr->src[0]);
 +               nir_variable *orig_var =
 +                  orig ? nir_deref_instr_get_variable(orig) : NULL;
++               struct emu_mesh_pair *ppair = NULL;
++               for (unsigned i = 0; i < pair_count; i++) {
++                  if (pairs[i].is_payload &&
++                      pairs[i].mesh_var == orig_var) {
++                     ppair = &pairs[i];
++                     break;
++                  }
++               }
++               if (ppair != NULL) {
++                  /* Task payload atomic on the mesh side: execute
++                   * on the owning launch's scratch slot.  Capture
++                   * combinations bail at the pre-scan, so no pass
++                   * gating is needed beyond the shared pattern. */
++                  nir_def *base = emu_payload_slot_addr(
++                     &b, launch_idx, ppair->payload_off,
++                     task_payload_stride, task_payload_max_slots);
++                  nir_def *paddr = emu_scratch_addr_from_base(
++                     &b, base, orig, orig_var->type);
++                  if (paddr == NULL) {
++                     ralloc_free(nir);
++                     return VK_SUCCESS;
++                  }
++                  nir_variable *ptmp_var = nir_local_variable_create(
++                     impl,
++                     intr->def.bit_size == 64 ? glsl_uint64_t_type()
++                                               : glsl_uint_type(),
++                     "emu_atom_result");
++                  nir_store_var(&b, ptmp_var,
++                                nir_imm_intN_t(&b, 0,
++                                               intr->def.bit_size), 0x1);
++                  if (capture_needed) {
++                     nir_push_if(&b, nir_ieq_imm(
++                        &b, nir_load_var(&b, capture_var), 0));
++                  }
++                  nir_def *presult;
++                  if (intr->intrinsic == nir_intrinsic_deref_atomic) {
++                     presult = nir_global_atomic(
++                        &b, intr->def.bit_size, paddr, intr->src[1].ssa,
++                        .atomic_op = nir_intrinsic_atomic_op(intr));
++                  } else {
++                     presult = nir_global_atomic_swap(
++                        &b, intr->def.bit_size, paddr, intr->src[1].ssa,
++                        intr->src[2].ssa,
++                        .atomic_op = nir_intrinsic_atomic_op(intr));
++                  }
++                  nir_store_var(&b, ptmp_var, presult, 0x1);
++                  if (capture_needed)
++                     nir_pop_if(&b, NULL);
++                  nir_def_replace(&intr->def, nir_load_var(&b, ptmp_var));
++                  break;
++               }
 +               struct emu_shared_var *svar = NULL;
 +               for (unsigned i = 0; i < shared_count; i++) {
 +                  if (shared_vars[i].var == orig_var) {
@@ -2422,7 +2546,7 @@
                 nir_instr_remove(&intr->instr);
                 break;
              default:
-@@ -2936,6 +5031,10 @@
+@@ -2936,6 +5127,10 @@
        }
     }
  
@@ -2433,7 +2557,7 @@
     /* Wrap the body in the per-thread loop: extract the original
      * body, emit loop head, reinsert the body inside the loop. */
     nir_builder b = nir_builder_create(impl);
-@@ -2944,9 +5043,51 @@
+@@ -2944,9 +5139,51 @@
     nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
                                          nir_after_impl(impl));
     b.cursor = junction;
@@ -2485,7 +2609,7 @@
     nir_loop *loop = nir_push_loop(&b);
     nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
                                  total_threads));
-@@ -2954,8 +5095,20 @@
+@@ -2954,8 +5191,20 @@
     nir_store_var(&b, tid_var,
                   nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
     nir_pop_loop(&b, loop);
@@ -2508,7 +2632,17 @@
     {
        nir_def *vc = nir_umin_imm(&b, nir_load_var(&b, vert_count_var),
                                   max_verts_out);
-@@ -3045,6 +5198,8 @@
+@@ -3020,7 +5269,8 @@
+                pair->member_offset_B);
+             const struct glsl_type *elem =
+                glsl_get_array_element(pair->mesh_var->type);
+-            const struct glsl_type *lt = pair->is_position_struct
++            const struct glsl_type *lt = pair->emit_type ? pair->emit_type :
++               pair->is_position_struct
+                ? glsl_get_struct_field(elem, 0) : elem;
+             nir_def *val = nir_load_global(
+                &b, glsl_get_vector_elements(lt),
+@@ -3045,6 +5295,8 @@
                      0x1);
        nir_pop_loop(&b, loop2);
     }
@@ -2517,7 +2651,7 @@
  
     /* The original mesh output variables are now dead (all accesses
      * redirected to scratch); DCE their remaining deref chains and
-@@ -3052,6 +5207,11 @@
+@@ -3052,6 +5304,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -2529,7 +2663,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +5228,8 @@
+@@ -3068,7 +5325,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -2539,7 +2673,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +5356,347 @@
+@@ -3195,6 +5453,347 @@
        }
     }
  
@@ -3369,17 +3503,17 @@
 +          * scratch+16.  Zero the header and preset the draw-count
 +          * struct's instanceCount word (draw params are fetched
 +          * from scratch+0 by the DRAW macro below). */
-+         memset(scratch_map, 0, 4096);
++         memset(scratch_map, 0, 16384);
 +         ((uint32_t *)scratch_map)[1] = 1;
 +
 +         /* Per-launch draws (one GS draw per task workgroup,
 +          * dims/params fetched from that launch's slots at
-+          * +16/+2048) avoid relying on GS-side slot scans when
++          * +16/+8192) avoid relying on GS-side slot scans when
 +          * the launch count fits the param region (dims slots at
-+          * +16/+2048 meet after 127 launches);
++          * +16/+8192 meet after 511 launches);
 +          * larger grids fall back to the single slot-0 draw. */
 +         const uint64_t launches = (uint64_t)x * y * z;
-+         per_launch_mode = launches <= 127;
++         per_launch_mode = launches <= 511;
 +      }
     }
  
@@ -3422,7 +3556,7 @@
 +            }
 +            const uint64_t view_scratch_addr =
 +               view_scratch_mem->mem->va->addr;
-+            memset(view_scratch_mem->mem->map, 0, 4096);
++            memset(view_scratch_mem->mem->map, 0, 16384);
 +            ((uint32_t *)view_scratch_mem->mem->map)[1] = 1;
 +            nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
 +                                          mesh_scratch_addr,
@@ -3519,7 +3653,7 @@
 +                  P_INLINE_DATA(p, (uint32_t)k /* draw_index */);
 +                  nv_push_update_count(p, 4);
 +                  nvk_cmd_buffer_push_indirect(cmd,
-+                                               view_scratch_addr + 2048 + k * 16, 16);
++                                               view_scratch_addr + 8192 + k * 16, 16);
 +               }
 +            } else {
 +               /* Dims and draw params come from scratch (written by the
@@ -3638,7 +3772,7 @@
 +               }
 +               const uint64_t task_scratch_addr =
 +                  task_scratch_mem->mem->va->addr;
-+               memset(task_scratch_mem->mem->map, 0, 4096);
++               memset(task_scratch_mem->mem->map, 0, 16384);
 +               ((uint32_t *)task_scratch_mem->mem->map)[1] = 1;
 +               nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
 +                                             mesh_scratch_addr,
