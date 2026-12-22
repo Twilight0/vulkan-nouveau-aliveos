@@ -58,6 +58,8 @@
 #include "vk_meshint8-spv.h"
 #include "vk_meshfirstchain-spv.h"
 #include "vk_mesh2046-spv.h"
+#include "vk_mesh4095-spv.h"
+#include "vk_mesh2047-spv.h"
 #include "vk_mesh1only-spv.h"
 #include "vk_meshint8red-spv.h"
 #include "vk_meshloopchain-spv.h"
@@ -1416,6 +1418,24 @@ int main(void)
         pipe40 = make_test_pipe(dev, rp, playout, stages, 2);
     }
 
+    /* 4096 heterogeneous direct launches across three scan
+     * batches: only launch 4095 raises the triangle. */
+    VkPipeline pipe41;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_task1023_spv, vk_task1023_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_mesh2047_spv, vk_mesh2047_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe41 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1633,6 +1653,8 @@ int main(void)
         { "task 1023 launches 1022only", 32, 1023 },
         { "task 2047 launches 2046only", 41, 2047 },
         { "task indirect hetero payload1", 42, 2 },
+        { "task 4096 launches 4095only", 44, 4096 },
+        { "task 2048 launches 2047only", 44, 2048 },
         { "mesh loopvar overflow 1x1x1", 33, 1 },
         { "mesh prim struct color 1x1x1", 34, 1 },
         { "mesh user struct color 1x1x1", 35, 1 },
@@ -1715,8 +1737,9 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          cases[tc].kind >= 40 ? pipe37 :
+                          cases[tc].kind >= 44 ? pipe41 :
                           cases[tc].kind >= 43 ? pipe40 :
+                          cases[tc].kind >= 40 ? pipe37 :
                           cases[tc].kind >= 42 ? pipe39 :
                           cases[tc].kind >= 41 ? pipe38 :
                           cases[tc].kind >= 40 ? pipe34 :
