@@ -126,6 +126,11 @@
 # at depth >= 3, verified empirically: a 4-hop chain yields
 # one hop less than the correct value).
 #
+# Capture chained through read_first_invocation propagates
+# depth through the pass-through level; sub-32-bit (non-bool)
+# capture sources bail in the pre-scan instead of trapping on
+# byte-stride capture slots claiming 4-byte alignment.
+#
 # taskShader is advertised on MAXWELL_A+ (gated to
 # MAXWELL_A..<TURING_A like meshShader; Turing keeps its
 # hardware path).  Unsupported shapes (subgroup ops outside the
@@ -997,7 +1002,7 @@
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
     }
-@@ -2704,60 +3510,319 @@
+@@ -2704,60 +3510,325 @@
         nir_instr_type_phi)
        return VK_SUCCESS;
  
@@ -1077,6 +1082,12 @@
 +                         !(src->bit_size == 1 && src->num_components == 1))
 +                        return VK_SUCCESS;
 +                  }
++                  /* Sub-32-bit (but not bool) capture sources
++                   * would use byte-stride capture slots claiming
++                   * 4-byte alignment and trap MISALIGNED_ADDR. */
++                  if (intr->src[0].ssa->bit_size > 1 &&
++                      intr->src[0].ssa->bit_size < 32)
++                     return VK_SUCCESS;
 +                  capture_present = true;
 +                  continue;
 +               }
@@ -1340,7 +1351,7 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2777,9 +3842,62 @@
+@@ -2777,9 +3848,62 @@
        const struct glsl_type *elem = glsl_get_array_element(var->type);
        pair->elem_stride_B = align(emu_type_size_B(elem),
                                    emu_type_align_B(elem));
@@ -1406,7 +1417,7 @@
               !glsl_type_is_vector(glsl_get_struct_field(elem, 0)) ||
               glsl_get_vector_elements(glsl_get_struct_field(elem, 0)) != 4) {
              ralloc_free(nir);
-@@ -2792,6 +3910,21 @@
+@@ -2792,6 +3916,21 @@
           pos_var->data.location = VARYING_SLOT_POS;
           pos_var->data.driver_location = VARYING_SLOT_POS;
           pair->gs_var = pos_var;
@@ -1428,7 +1439,7 @@
        } else {
           nir_variable *gs_var = nir_variable_create(nir, nir_var_shader_out,
                                                      elem, var->name);
-@@ -2802,18 +3935,197 @@
+@@ -2802,18 +3941,197 @@
        }
        pair_count++;
     }
@@ -1626,7 +1637,7 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2827,6 +4139,491 @@
+@@ -2827,6 +4145,491 @@
              nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
  
              switch (intr->intrinsic) {
@@ -2118,7 +2129,7 @@
              case nir_intrinsic_load_local_invocation_id:
                 nir_def_replace(&intr->def,
                                 emu_local_id_vec(&b, nir_load_var(&b, tid_var),
-@@ -2836,6 +4633,14 @@
+@@ -2836,6 +4639,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -2133,7 +2144,7 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +4697,376 @@
+@@ -2892,10 +4703,376 @@
                       break;
                    }
                 }
@@ -2514,7 +2525,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2903,13 +5074,37 @@
+@@ -2903,13 +5080,37 @@
                 if (is_store) {
                    unsigned mask = nir_intrinsic_write_mask(intr);
                    nir_def *value = intr->src[1].ssa;
@@ -2557,7 +2568,7 @@
                    nir_instr_remove(&intr->instr);
                 } else {
                    const struct glsl_type *t = orig->type;
-@@ -2921,12 +5116,263 @@
+@@ -2921,12 +5122,263 @@
                 }
                 break;
              }
@@ -2821,7 +2832,7 @@
                 nir_instr_remove(&intr->instr);
                 break;
              default:
-@@ -2936,6 +5382,10 @@
+@@ -2936,6 +5388,10 @@
        }
     }
  
@@ -2832,7 +2843,7 @@
     /* Wrap the body in the per-thread loop: extract the original
      * body, emit loop head, reinsert the body inside the loop. */
     nir_builder b = nir_builder_create(impl);
-@@ -2944,9 +5394,55 @@
+@@ -2944,9 +5400,55 @@
     nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
                                          nir_after_impl(impl));
     b.cursor = junction;
@@ -2888,7 +2899,7 @@
     nir_loop *loop = nir_push_loop(&b);
     nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
                                  total_threads));
-@@ -2954,8 +5450,20 @@
+@@ -2954,8 +5456,20 @@
     nir_store_var(&b, tid_var,
                   nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
     nir_pop_loop(&b, loop);
@@ -2911,7 +2922,7 @@
     {
        nir_def *vc = nir_umin_imm(&b, nir_load_var(&b, vert_count_var),
                                   max_verts_out);
-@@ -2996,20 +5504,6 @@
+@@ -2996,20 +5510,6 @@
        }
  
        nir_push_if(&b, nir_ine_imm(&b, valid, 0));
@@ -2932,7 +2943,7 @@
        for (unsigned s = 0; s < verts_per_prim; s++) {
           for (unsigned i = 0; i < pair_count; i++) {
              struct emu_mesh_pair *pair = &pairs[i];
-@@ -3020,7 +5514,8 @@
+@@ -3020,7 +5520,8 @@
                 pair->member_offset_B);
              const struct glsl_type *elem =
                 glsl_get_array_element(pair->mesh_var->type);
@@ -2942,7 +2953,7 @@
                 ? glsl_get_struct_field(elem, 0) : elem;
              nir_def *val = nir_load_global(
                 &b, glsl_get_vector_elements(lt),
-@@ -3036,6 +5531,26 @@
+@@ -3036,6 +5537,26 @@
              nir_store_var(&b, pair->gs_var, val,
                            BITFIELD_MASK(val->num_components));
           }
@@ -2969,7 +2980,7 @@
           nir_emit_vertex(&b);
        }
        nir_end_primitive(&b);
-@@ -3045,6 +5560,8 @@
+@@ -3045,6 +5566,8 @@
                      0x1);
        nir_pop_loop(&b, loop2);
     }
@@ -2978,7 +2989,7 @@
  
     /* The original mesh output variables are now dead (all accesses
      * redirected to scratch); DCE their remaining deref chains and
-@@ -3052,6 +5569,11 @@
+@@ -3052,6 +5575,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -2990,7 +3001,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +5590,8 @@
+@@ -3068,7 +5596,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -3000,7 +3011,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +5718,347 @@
+@@ -3195,6 +5724,347 @@
        }
     }
  
