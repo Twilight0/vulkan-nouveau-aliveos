@@ -1,7 +1,7 @@
 pkgbase = vulkan-nouveau-aliveos
 	pkgdesc = Open-source Vulkan driver for NVIDIA GPUs (AliveOS NVK / Fermi research fork)
 	pkgver = 26.3.2
-	pkgrel = 59
+	pkgrel = 60
 	epoch = 1
 	url = https://github.com/Twilight0/vulkan-nouveau-aliveos
 	arch = x86_64
@@ -43,7 +43,7 @@ pkgbase = vulkan-nouveau-aliveos
 	depends = zlib
 	depends = zstd
 	optdepends = vulkan-mesa-layers: additional vulkan layers
-	provides = vulkan-nouveau=1:26.3.2-59
+	provides = vulkan-nouveau=1:26.3.2-60
 	provides = vulkan-driver
 	conflicts = vulkan-nouveau
 	options = !lto
@@ -166,7 +166,7 @@ pkgbase = vulkan-nouveau-aliveos
 	sha256sums = baaf88eebc1fb4156d413bd989eb6bd0a62347f41168845c4b6d07beae24e2c0
 	sha256sums = 147ed02135c4db04cac6d9468a8921818f37c9b949d823e8f1347f5651cb97ae
 	sha256sums = 8866f61a0c530804ca64c1368eb0995a4c4c6936669fa6dc6e66729a113eb822
-	sha256sums = 0c3595053a3665b2009d11dda07c3400d846cabf520add1ceddda5fd467a35b8
+	sha256sums = 3e413c7e9a71bbbe06d5f9ee9dda23d14f858cef6584daf09e7e6143f7ed5a8d
 	sha256sums = b8aa498d22c9bbaf482329839bc5620c46be275a19a812e9a22a2b07529a642a
 	sha256sums = 67914ab451f3bfd2e69e5e9d2ef3858484e7074d63f204fd166ec391b54de21d
 	sha256sums = ed646292ffc8188ef8ea4d1e0e0150fb15a5c2e12ad9b8fc191ae7a8a7f3c4b9

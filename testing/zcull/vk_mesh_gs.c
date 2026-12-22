@@ -38,6 +38,8 @@
 #include "vk_meshoutpartial-spv.h"
 #include "vk_taskpayloadpartial-spv.h"
 #include "vk_meshpayloadpartial-spv.h"
+#include "vk_meshbudget-spv.h"
+#include "vk_taskatomic-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -1095,6 +1097,42 @@ int main(void)
         pipe21 = make_test_pipe(dev, rp, playout, stages, 3);
     }
 
+    /* Task+mesh pipeline whose mesh shader has a 16 KiB shared
+     * array: exceeds the old 12 KiB task-path staging cap and
+     * exercises the 60 KiB staging budget. */
+    VkPipeline pipe22;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_taskmesh_task_spv, vk_taskmesh_task_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshbudget_spv, vk_meshbudget_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe22 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
+    /* Task pipeline with an atomic add on the task payload. */
+    VkPipeline pipe23;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_taskatomic_spv, vk_taskatomic_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_taskmesh_mesh_spv, vk_taskmesh_mesh_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe23 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1303,6 +1341,8 @@ int main(void)
         { "task subgroup 1x1x1", 23, 1 },
         { "mesh out partial 1x1x1", 24, 1 },
         { "task payload partial 1x1x1", 25, 1 },
+        { "mesh budget 16K shared 1x1x1", 26, 1 },
+        { "task payload atomic 1x1x1", 27, 1 },
     };
     int failures = 0;
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
@@ -1330,6 +1370,8 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 27 ? pipe23 :
+                          cases[tc].kind >= 26 ? pipe22 :
                           cases[tc].kind >= 25 ? pipe21 :
                           cases[tc].kind >= 24 ? pipe20 :
                           cases[tc].kind >= 23 ? pipe19 :
