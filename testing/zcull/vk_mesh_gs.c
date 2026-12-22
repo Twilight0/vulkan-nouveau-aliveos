@@ -1436,6 +1436,24 @@ int main(void)
         pipe41 = make_test_pipe(dev, rp, playout, stages, 3);
     }
 
+    /* Indirect hetero at the payload-slot boundary: 2048
+     * launches in one indirect draw, only launch 2047 raises. */
+    VkPipeline pipe42;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_task1023_spv, vk_task1023_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_mesh2047_spv, vk_mesh2047_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe42 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1654,6 +1672,7 @@ int main(void)
         { "task 2047 launches 2046only", 41, 2047 },
         { "task indirect hetero payload1", 42, 2 },
         { "task 4096 launches 4095only", 44, 4096 },
+        { "task indirect 2048 hetero", 45, 1 },
         { "task 2048 launches 2047only", 44, 2048 },
         { "mesh loopvar overflow 1x1x1", 33, 1 },
         { "mesh prim struct color 1x1x1", 34, 1 },
@@ -1737,6 +1756,7 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 45 ? pipe42 :
                           cases[tc].kind >= 44 ? pipe41 :
                           cases[tc].kind >= 43 ? pipe40 :
                           cases[tc].kind >= 40 ? pipe37 :
@@ -1778,7 +1798,11 @@ int main(void)
                           cases[tc].kind >= 5 ? pipe4 :
                           cases[tc].kind >= 4 ? pipe3 :
                           cases[tc].kind >= 3 ? pipe2 : pipe);
-        if (cases[tc].kind == 0) {
+        if (cases[tc].kind == 45) {
+            uint32_t *cmds = indirect_map;
+            cmds[0] = 2048; cmds[1] = 1; cmds[2] = 1;
+            draw_mesh_indirect2(cmd, indirect_buf, 0, 1, 12);
+        } else if (cases[tc].kind == 0) {
             draw_mesh(cmd, 1, 1, 1);
             draw_mesh(cmd, 2, 2, 1);
         } else if (cases[tc].kind == 13 || cases[tc].kind == 42) {
