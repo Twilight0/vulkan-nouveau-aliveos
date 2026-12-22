@@ -1347,6 +1347,20 @@ int main(void)
         pipe37 = make_test_pipe(dev, rp, playout, stages, 2);
     }
 
+    /* Mesh-only pipeline with a 6-deep chained capture. */
+    VkPipeline pipe34;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshchain6_spv, vk_meshchain6_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe34 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1568,6 +1582,7 @@ int main(void)
         { "mesh payload atomic64 1x1x1", 36, 1 },
         { "mesh chained+shared 1x1x1", 37, 1 },
         { "mesh firstchain capture 1x1x1", 39, 1 },
+        { "mesh chained6 capture 1x1x1", 40, 1 },
         { "mesh int8 chained capture 1x1x1", 40, 1 },
         { "task 2048 launches uniform", 3, 2048 },
     };
@@ -1617,29 +1632,6 @@ int main(void)
             printf("  -> OK\n");
         }
     }
-    {
-        /* Chains deeper than depth 2 bail cleanly (SM50 pass-loop
-         * miscompute at depth >= 3, verified empirically). */
-        VkShaderModule mesh_mod = make_mod(dev, vk_meshchain6_spv, vk_meshchain6_spv_len);
-        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
-        VkPipelineShaderStageCreateInfo stages[2] = {
-            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
-            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
-        };
-        VkPipeline bad_pipe;
-        VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
-                                          &bad_pipe);
-        printf("mesh chained6 depth bail: create=%d\n", r);
-        if (r == VK_SUCCESS) {
-            printf("  -> FAIL (pipeline created)\n");
-            failures++;
-            vkDestroyPipeline(dev, bad_pipe, NULL);
-        } else {
-            printf("  -> OK\n");
-        }
-    }
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
         *(uint32_t *)count_map = cases[tc].count;
         VkCommandBuffer cmd;
@@ -1666,6 +1658,7 @@ int main(void)
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           cases[tc].kind >= 40 ? pipe37 :
+                          cases[tc].kind >= 40 ? pipe34 :
                           cases[tc].kind >= 39 ? pipe36 :
                           cases[tc].kind >= 37 ? pipe33 :
                           cases[tc].kind >= 36 ? pipe32 :

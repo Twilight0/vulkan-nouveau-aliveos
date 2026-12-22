@@ -1,4 +1,5 @@
-; Mesh shader with a 6-deep chained subgroup capture: s1..s6 =
+; Mesh shader with a 6-deep chained subgroup capture (32 threads
+; so shuffle_down values do not saturate at lane 3): s1..s6 =
 ; successive shuffle_down(tid,1) hops; lane 0 sees s6 == 6.0.
 ; the triangle is raised only when lane 0 sees s6 == 6.0.
 ; Minimal mesh shader: 4 threads, triangle (0,1,2), per-vertex
@@ -11,8 +12,8 @@
                OpExtension "SPV_EXT_mesh_shader"
                OpMemoryModel Logical GLSL450
                OpEntryPoint MeshEXT %main "main" %gid %wgid %outPos %outColor %outIdx
-               OpExecutionMode %main LocalSize 4 1 1
-               OpExecutionMode %main OutputVertices 4
+               OpExecutionMode %main LocalSize 32 1 1
+               OpExecutionMode %main OutputVertices 32
                OpExecutionMode %main OutputPrimitivesEXT 2
                OpExecutionMode %main OutputTrianglesEXT
                OpSource GLSL 450
@@ -42,10 +43,11 @@
 %ptrInputv3int = OpTypePointer Input %v3int
        %PV = OpTypeStruct %v4float
       %c4 = OpConstant %uint 4
+     %c32 = OpConstant %uint 32
       %c1 = OpConstant %uint 1
       %c3 = OpConstant %uint 3
-     %arrPV = OpTypeArray %PV %c4
-    %arrCol = OpTypeArray %v4float %c4
+     %arrPV = OpTypeArray %PV %c32
+    %arrCol = OpTypeArray %v4float %c32
      %arrIdx = OpTypeArray %v3uint %c1
 %ptrOutputPV = OpTypePointer Output %PV
 %ptrOutputVec4 = OpTypePointer Output %v4float
