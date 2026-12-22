@@ -57,6 +57,8 @@
 #include "vk_meshchain6-spv.h"
 #include "vk_meshint8-spv.h"
 #include "vk_meshfirstchain-spv.h"
+#include "vk_mesh2046-spv.h"
+#include "vk_mesh1only-spv.h"
 #include "vk_meshloopchain-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -1361,6 +1363,44 @@ int main(void)
         pipe34 = make_test_pipe(dev, rp, playout, stages, 2);
     }
 
+    /* 2047 heterogeneous direct launches via the GS slot scan:
+     * task writes payload = WorkGroupID, mesh raises only for
+     * launch 2046. */
+    VkPipeline pipe38;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_task1023_spv, vk_task1023_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_mesh2046_spv, vk_mesh2046_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe38 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
+    /* Indirect heterogeneous task draws via the GS slot scan:
+     * draw 1 launches two task workgroups (payloads 0 and 1);
+     * only payload 1 raises the triangle. */
+    VkPipeline pipe39;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_task128_spv, vk_task128_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_mesh1only_spv, vk_mesh1only_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe39 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1576,6 +1616,8 @@ int main(void)
         { "mesh pointsize struct 1x1x1", 30, 1 },
         { "mesh chained capture 1x1x1", 31, 1 },
         { "task 1023 launches 1022only", 32, 1023 },
+        { "task 2047 launches 2046only", 41, 2047 },
+        { "task indirect hetero payload1", 42, 2 },
         { "mesh loopvar overflow 1x1x1", 33, 1 },
         { "mesh prim struct color 1x1x1", 34, 1 },
         { "mesh user struct color 1x1x1", 35, 1 },
@@ -1658,6 +1700,8 @@ int main(void)
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           cases[tc].kind >= 40 ? pipe37 :
+                          cases[tc].kind >= 42 ? pipe39 :
+                          cases[tc].kind >= 41 ? pipe38 :
                           cases[tc].kind >= 40 ? pipe34 :
                           cases[tc].kind >= 39 ? pipe36 :
                           cases[tc].kind >= 37 ? pipe33 :
@@ -1697,7 +1741,7 @@ int main(void)
         if (cases[tc].kind == 0) {
             draw_mesh(cmd, 1, 1, 1);
             draw_mesh(cmd, 2, 2, 1);
-        } else if (cases[tc].kind == 13) {
+        } else if (cases[tc].kind == 13 || cases[tc].kind == 42) {
             draw_mesh_indirect2(cmd, indirect_buf, 0, 2, 12);
         } else if (cases[tc].kind == 14) {
             draw_mesh_indirect_count2(cmd, indirect_buf, 0, count_buf, 0, 2, 12);

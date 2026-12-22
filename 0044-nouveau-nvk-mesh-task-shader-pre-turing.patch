@@ -144,6 +144,15 @@
 # threads a 6-deep chain verifies correctly.  The level cap
 # only bounds loop-carried chains whose fixpoint diverges.
 #
+# Oversized and indirect task launches use a GS-side slot
+# scan: the recording writes a mode word at the top staging
+# slot and a ~0u draw_index sentinel in the task dispatch
+# root; the task shader stores dims for up to 2047 launches
+# (params only in per-launch mode, since the param region
+# overlaps dims entries 1023+), and the GS finds the launch
+# owning gl_PrimitiveIDIn by cumulative dims counts, falling
+# back to slot 0 when the scan cannot contain it.
+#
 # taskShader is advertised on MAXWELL_A+ (gated to
 # MAXWELL_A..<TURING_A like meshShader; Turing keeps its
 # hardware path).  Unsupported shapes (subgroup ops outside the
@@ -1210,7 +1219,7 @@
 +            }
 +            ralloc_free(staint.defs);
 +            ralloc_free(staint.vars);
-+         }
+          }
 +         if (!bad) {
 +            /* Chained capture (a capture source derived from
 +             * another subgroup result) is supported by extra
@@ -1224,7 +1233,7 @@
 +             * fixpoint without bound and bail here. */
 +            if (max_level > 8)
 +               bad = true;
-          }
++         }
 +         ralloc_free(taint.defs);
 +         ralloc_free(taint.vars);
 +         ralloc_free(shared_vars);
@@ -1445,7 +1454,7 @@
        } else {
           nir_variable *gs_var = nir_variable_create(nir, nir_var_shader_out,
                                                      elem, var->name);
-@@ -2802,18 +3934,197 @@
+@@ -2802,18 +3934,279 @@
        }
        pair_count++;
     }
@@ -1553,11 +1562,93 @@
 +    * needed in the GS.  (Grids over the per-launch cap fall back
 +    * to a single draw where draw_index is 0 for every prim.) */
 +   nir_def *launch_idx = NULL;
++   nir_def *emu_dims = NULL;
++   nir_def *emu_lin = NULL;
++   bool use_scan = false;
 +   if (have_task_stage) {
 +      nir_builder pb = nir_builder_create(impl);
 +      pb.cursor = nir_before_instr(
 +         nir_block_first_instr(nir_start_block(impl)));
 +      launch_idx = nir_load_mesh_draw_slot(&pb);
++
++      /* Slot-scan fallback for oversized/indirect launches: the
++       * recording runs a single GO draw for all launches (mode
++       * word at the top staging slot, written by the driver),
++       * and the GS finds the launch owning gl_PrimitiveIDIn by
++       * scanning the dims slots' cumulative counts.  Per-launch
++       * draws (mode 0) keep the draw_index/root-dims path. */
++      /* Fixed slot at the top of the staging budget (the
++       * recording writes the mode word there): no allocation
++       * shifts for existing pipelines.  Reserve headroom for
++       * the capture-site allocations that follow; if staging
++       * ends up reaching the slot anyway, bail below. */
++      use_scan =
++         scratch_total_B + 8192 <= EMU_SCRATCH_STAGING_BUDGET_B - 16;
++      const unsigned scan_mode_slot =
++         EMU_SCRATCH_STAGING_OFF + EMU_SCRATCH_STAGING_BUDGET_B - 16;
++      if (use_scan) {
++      nir_def *mode = nir_load_global(
++         &pb, 1, 32,
++         nir_iadd_imm(&pb, nir_load_mesh_scratch_address(&pb),
++                      scan_mode_slot),
++         .align_mul = 4);
++      nir_def *primid = nir_load_primitive_id(&pb);
++      nir_variable *cum_var =
++         nir_local_variable_create(impl, glsl_uint_type(), "emu_scan_cum");
++      nir_variable *launch_var =
++         nir_local_variable_create(impl, glsl_uint_type(), "emu_scan_launch");
++      nir_variable *found_var =
++         nir_local_variable_create(impl, glsl_uint_type(), "emu_scan_found");
++      nir_variable *dims_var =
++         nir_local_variable_create(impl, glsl_vec4_type(), "emu_scan_dims");
++      nir_store_var(&pb, cum_var, nir_imm_int(&pb, 0), 0x1);
++      nir_store_var(&pb, launch_var, nir_imm_int(&pb, 0), 0x1);
++      nir_store_var(&pb, found_var, nir_imm_int(&pb, 0), 0x1);
++      nir_store_var(&pb, dims_var, nir_imm_zero(&pb, 4, 32), 0xf);
++      {
++         nir_loop *scan_loop = nir_push_loop(&pb);
++         nir_def *cur_launch = nir_load_var(&pb, launch_var);
++         nir_break_if(&pb, nir_uge_imm(&pb, cur_launch, 2047));
++         nir_def *dims_cur = nir_load_global(
++            &pb, 4, 32,
++            nir_iadd(&pb,
++                     nir_iadd_imm(&pb, nir_load_mesh_scratch_address(&pb),
++                                  EMU_SCRATCH_DIMS_OFF),
++                     nir_imul_imm(&pb, nir_u2u64(&pb, cur_launch), 16)),
++            .align_mul = 4);
++         nir_store_var(&pb, dims_var, dims_cur, 0xf);
++         nir_push_if(&pb, nir_ult(&pb, primid,
++                                  nir_iadd(&pb, nir_load_var(&pb, cum_var),
++                                           nir_channel(&pb, dims_cur, 3))));
++         nir_store_var(&pb, found_var, nir_imm_int(&pb, 1), 0x1);
++         nir_jump(&pb, nir_jump_break);
++         nir_pop_if(&pb, NULL);
++         nir_store_var(&pb, cum_var,
++                       nir_iadd(&pb, nir_load_var(&pb, cum_var),
++                                nir_channel(&pb, dims_cur, 3)), 0x1);
++         nir_store_var(&pb, launch_var,
++                       nir_iadd_imm(&pb, cur_launch, 1), 0x1);
++         nir_pop_loop(&pb, scan_loop);
++      }
++      nir_def *use_scan = nir_iand(
++         &pb, nir_ine_imm(&pb, mode, 0),
++         nir_ine_imm(&pb, nir_load_var(&pb, found_var), 0));
++      launch_idx = nir_bcsel(&pb, use_scan,
++                             nir_load_var(&pb, launch_var), launch_idx);
++      nir_def *scan_dims = nir_load_var(&pb, dims_var);
++      nir_def *root_dims = nir_load_mesh_dispatch_dims(&pb);
++      emu_dims = nir_vec3(
++         &pb,
++         nir_bcsel(&pb, use_scan, nir_channel(&pb, scan_dims, 0),
++                   nir_channel(&pb, root_dims, 0)),
++         nir_bcsel(&pb, use_scan, nir_channel(&pb, scan_dims, 1),
++                   nir_channel(&pb, root_dims, 1)),
++         nir_bcsel(&pb, use_scan, nir_channel(&pb, scan_dims, 2),
++                   nir_channel(&pb, root_dims, 2)));
++      emu_lin = nir_bcsel(&pb, use_scan,
++                          nir_isub(&pb, primid, nir_load_var(&pb, cum_var)),
++                          primid);
++      }
 +   }
 +
 +   /* Shared-capture analysis: when barriers are top-level and
@@ -1643,7 +1734,7 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2827,6 +4138,493 @@
+@@ -2827,6 +4220,493 @@
              nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
  
              switch (intr->intrinsic) {
@@ -2137,7 +2228,7 @@
              case nir_intrinsic_load_local_invocation_id:
                 nir_def_replace(&intr->def,
                                 emu_local_id_vec(&b, nir_load_var(&b, tid_var),
-@@ -2836,6 +4634,14 @@
+@@ -2836,9 +4716,18 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -2150,9 +2241,43 @@
 +                                        nir_imm_int(&b, 0)));
 +               break;
              case nir_intrinsic_load_workgroup_id: {
-                nir_def *dims = nir_load_mesh_dispatch_dims(&b);
-                nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +4698,376 @@
+-               nir_def *dims = nir_load_mesh_dispatch_dims(&b);
+-               nir_def *lin = nir_load_primitive_id(&b);
++               nir_def *dims = emu_dims ? emu_dims :
++                  nir_load_mesh_dispatch_dims(&b);
++               nir_def *lin = emu_lin ? emu_lin : nir_load_primitive_id(&b);
+                nir_def *dx = nir_channel(&b, dims, 0);
+                nir_def *dy = nir_channel(&b, dims, 1);
+                nir_def *rem = nir_udiv(&b, lin, dx);
+@@ -2852,8 +4741,9 @@
+                nir_def *local = emu_local_id_vec(&b, nir_load_var(&b, tid_var),
+                                                  local_size[0], local_size[1],
+                                                  local_size[2]);
+-               nir_def *dims = nir_load_mesh_dispatch_dims(&b);
+-               nir_def *lin = nir_load_primitive_id(&b);
++               nir_def *dims = emu_dims ? emu_dims :
++                  nir_load_mesh_dispatch_dims(&b);
++               nir_def *lin = emu_lin ? emu_lin : nir_load_primitive_id(&b);
+                nir_def *dx = nir_channel(&b, dims, 0);
+                nir_def *dy = nir_channel(&b, dims, 1);
+                nir_def *rem = nir_udiv(&b, lin, dx);
+@@ -2870,10 +4760,13 @@
+                break;
+             }
+             case nir_intrinsic_load_num_workgroups:
+-               nir_def_replace(&intr->def, nir_load_mesh_dispatch_dims(&b));
++               nir_def_replace(&intr->def,
++                               emu_dims ? emu_dims :
++                               nir_load_mesh_dispatch_dims(&b));
+                break;
+             case nir_intrinsic_load_workgroup_index:
+-               nir_def_replace(&intr->def, nir_load_primitive_id(&b));
++               nir_def_replace(&intr->def,
++                               emu_lin ? emu_lin : nir_load_primitive_id(&b));
+                break;
+             case nir_intrinsic_store_deref:
+             case nir_intrinsic_load_deref:
+@@ -2892,10 +4785,376 @@
                       break;
                    }
                 }
@@ -2533,7 +2658,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2903,13 +5075,37 @@
+@@ -2903,13 +5162,37 @@
                 if (is_store) {
                    unsigned mask = nir_intrinsic_write_mask(intr);
                    nir_def *value = intr->src[1].ssa;
@@ -2576,7 +2701,7 @@
                    nir_instr_remove(&intr->instr);
                 } else {
                    const struct glsl_type *t = orig->type;
-@@ -2921,12 +5117,263 @@
+@@ -2921,12 +5204,263 @@
                 }
                 break;
              }
@@ -2840,7 +2965,7 @@
                 nir_instr_remove(&intr->instr);
                 break;
              default:
-@@ -2936,6 +5383,10 @@
+@@ -2936,6 +5470,10 @@
        }
     }
  
@@ -2851,7 +2976,7 @@
     /* Wrap the body in the per-thread loop: extract the original
      * body, emit loop head, reinsert the body inside the loop. */
     nir_builder b = nir_builder_create(impl);
-@@ -2944,9 +5395,55 @@
+@@ -2944,9 +5482,59 @@
     nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
                                          nir_after_impl(impl));
     b.cursor = junction;
@@ -2859,6 +2984,10 @@
 +    * subgroup captures are present (pass 0 captures, pass 1
 +    * computes).  Counts and elect flags reset each pass so
 +    * only the final pass's state reaches the emit phase. */
++   if (use_scan && scratch_total_B > EMU_SCRATCH_STAGING_BUDGET_B - 16) {
++      ralloc_free(nir);
++      return VK_SUCCESS;
++   }
 +   nir_store_var(&b, pass_var, nir_imm_int(&b, 0), 0x1);
 +   if (shared_capture) {
 +      nir_store_var(&b, flag_last_tid_var, nir_imm_int(&b, -1), 0x1);
@@ -2907,7 +3036,7 @@
     nir_loop *loop = nir_push_loop(&b);
     nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
                                  total_threads));
-@@ -2954,8 +5451,20 @@
+@@ -2954,8 +5542,20 @@
     nir_store_var(&b, tid_var,
                   nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
     nir_pop_loop(&b, loop);
@@ -2930,7 +3059,7 @@
     {
        nir_def *vc = nir_umin_imm(&b, nir_load_var(&b, vert_count_var),
                                   max_verts_out);
-@@ -2996,20 +5505,6 @@
+@@ -2996,20 +5596,6 @@
        }
  
        nir_push_if(&b, nir_ine_imm(&b, valid, 0));
@@ -2951,7 +3080,7 @@
        for (unsigned s = 0; s < verts_per_prim; s++) {
           for (unsigned i = 0; i < pair_count; i++) {
              struct emu_mesh_pair *pair = &pairs[i];
-@@ -3020,7 +5515,8 @@
+@@ -3020,7 +5606,8 @@
                 pair->member_offset_B);
              const struct glsl_type *elem =
                 glsl_get_array_element(pair->mesh_var->type);
@@ -2961,7 +3090,7 @@
                 ? glsl_get_struct_field(elem, 0) : elem;
              nir_def *val = nir_load_global(
                 &b, glsl_get_vector_elements(lt),
-@@ -3036,6 +5532,26 @@
+@@ -3036,6 +5623,26 @@
              nir_store_var(&b, pair->gs_var, val,
                            BITFIELD_MASK(val->num_components));
           }
@@ -2988,7 +3117,7 @@
           nir_emit_vertex(&b);
        }
        nir_end_primitive(&b);
-@@ -3045,6 +5561,8 @@
+@@ -3045,6 +5652,8 @@
                      0x1);
        nir_pop_loop(&b, loop2);
     }
@@ -2997,7 +3126,7 @@
  
     /* The original mesh output variables are now dead (all accesses
      * redirected to scratch); DCE their remaining deref chains and
-@@ -3052,6 +5570,11 @@
+@@ -3052,6 +5661,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -3009,7 +3138,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +5591,8 @@
+@@ -3068,7 +5682,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -3019,7 +3148,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +5719,360 @@
+@@ -3195,6 +5810,366 @@
        }
     }
  
@@ -3246,16 +3375,17 @@
 +                        /* Accumulate the draw total and store this launch's
 +                         * dims {x,y,z,count} plus its draw param struct
 +                         * {count,1,0,wg_linear} (per-launch draws
-+                         * fetch both).  Launches at or beyond the
-+                         * header capacity (1023) only contribute to
-+                         * the total: the single-draw fallback uses
-+                         * slot 0 (correct for uniform launches);
-+                         * storing their slots would corrupt the
-+                         * param/payload regions. */
++                         * fetch both). */
 +                        nir_global_atomic(
 +                           &b, 32, nir_load_mesh_scratch_address(&b), total,
 +                           .atomic_op = nir_atomic_op_iadd);
-+                        nir_push_if(&b, nir_ult_imm(&b, wg, 1023));
++                        /* Dims slots span the whole header (2047
++                         * entries); param structs live in the
++                         * second half and overlap dims entries
++                         * 1023+, so they are only written in
++                         * per-launch mode (draw slot != ~0u, set
++                         * by the recording for scan-mode draws). */
++                        nir_push_if(&b, nir_ult_imm(&b, wg, 2047));
 +                        nir_def *slot_addr =
 +                           nir_iadd_imm(&b, nir_load_mesh_scratch_address(&b),
 +                                        EMU_SCRATCH_DIMS_OFF);
@@ -3267,6 +3397,11 @@
 +                           nir_channel(&b, dims, 2), total);
 +                        nir_store_global(&b, slot_data, slot_addr,
 +                                         .align_mul = 4, .write_mask = 0xf);
++                        nir_pop_if(&b, NULL);
++                        nir_push_if(&b, nir_iand(
++                           &b, nir_ult_imm(&b, wg, 1023),
++                           nir_ine_imm(&b, nir_load_mesh_draw_slot(&b),
++                                       0xffffffffu)));
 +                        nir_def *param_addr = nir_iadd_imm(&b,
 +                                                           nir_load_mesh_scratch_address(&b),
 +                                                           EMU_SCRATCH_PARAM_OFF);
@@ -3802,7 +3937,7 @@
  #include "nv_push_cl9297.h"
  #include "nv_push_cl90b5.h"
  #include "nv_push_cl90c0.h"
-@@ -40,6 +43,11 @@
+@@ -40,6 +43,17 @@
  #include "clcd97.h"
  #include "drf.h"
  
@@ -3810,11 +3945,17 @@
 + * slots 32K, mesh staging (outputs + user shared) up to 60K.
 + * Must match EMU_SCRATCH_* in vk_pipeline.c. */
 +#define NVK_MESH_SCRATCH_SIZE (128 * 1024)
++/* GS slot-scan mode word at the top of the staging budget
++ * (EMU_SCRATCH_STAGING_OFF + EMU_SCRATCH_STAGING_BUDGET_B - 16
++ * in vk_pipeline.c): 1 = GS scans dims slots to decompose
++ * gl_PrimitiveIDIn (oversized/indirect launches), 0 = per-launch
++ * draws with draw_index/root dims. */
++#define NVK_MESH_SCAN_MODE_OFF (65536 + 61440 - 16)
 +
  static inline uint16_t
  nvk_cmd_buffer_3d_cls(struct nvk_cmd_buffer *cmd)
  {
-@@ -4895,6 +4903,15 @@
+@@ -4895,6 +4909,15 @@
     STATIC_ASSERT(NV9097_SET_RT_LAYER_CONTROL_V_SELECTS_LAYER == 0);
     mme_mthd(b, NV9097_SET_RT_LAYER);
     mme_emit(b, view_index);
@@ -3830,7 +3971,7 @@
  }
  
  static void
-@@ -5951,19 +5968,45 @@
+@@ -5951,19 +5974,47 @@
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
  
@@ -3873,11 +4014,13 @@
 +          * larger grids fall back to the single slot-0 draw. */
 +         const uint64_t launches = (uint64_t)x * y * z;
 +         per_launch_mode = launches <= 1023;
++         ((uint32_t *)scratch_map)[NVK_MESH_SCAN_MODE_OFF / 4] =
++            per_launch_mode ? 0 : 1;
 +      }
     }
  
     nvk_cmd_flush_gfx_state(cmd);
-@@ -5983,6 +6026,163 @@
+@@ -5983,6 +6034,167 @@
        P_INLINE_DATA(p, vk_to_nv9097_primitive_topology(
                           VK_PRIMITIVE_TOPOLOGY_POINT_LIST));
  
@@ -3917,6 +4060,8 @@
 +               view_scratch_mem->mem->va->addr;
 +            memset(view_scratch_mem->mem->map, 0, 32768);
 +            ((uint32_t *)view_scratch_mem->mem->map)[1] = 1;
++            ((uint32_t *)view_scratch_mem->mem->map)[NVK_MESH_SCAN_MODE_OFF / 4] =
++               per_launch_mode ? 0 : 1;
 +            nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
 +                                          mesh_scratch_addr,
 +                                          view_scratch_addr);
@@ -3935,6 +4080,8 @@
 +
 +            struct nvk_descriptor_state task_desc =
 +               cmd->state.gfx.descriptors;
++            nvk_descriptor_state_set_root(cmd, &task_desc, draw.draw_index,
++                                          per_launch_mode ? 0 : 0xffffffffu);
 +            const uint32_t base_wg[3] = { 0, 0, 0 };
 +            const uint32_t group_count[3] = { x, y, z };
 +            nvk_descriptor_state_set_root_array(cmd, &task_desc,
@@ -4041,7 +4188,7 @@
        p = nvk_cmd_buffer_push(cmd, 4);
        P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_SET_MESH_DIMS));
        P_INLINE_DATA(p, x);
-@@ -6063,42 +6263,189 @@
+@@ -6063,42 +6275,194 @@
     P_INLINE_DATA(p, vk_to_nv9097_primitive_topology(
                        VK_PRIMITIVE_TOPOLOGY_POINT_LIST));
  
@@ -4133,6 +4280,9 @@
 +                  task_scratch_mem->mem->va->addr;
 +               memset(task_scratch_mem->mem->map, 0, 32768);
 +               ((uint32_t *)task_scratch_mem->mem->map)[1] = 1;
++               /* Indirect task draws always use the GS slot scan
++                * (per-launch params are GPU-side only here). */
++               ((uint32_t *)task_scratch_mem->mem->map)[NVK_MESH_SCAN_MODE_OFF / 4] = 1;
 +               nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
 +                                             mesh_scratch_addr,
 +                                             task_scratch_addr);
@@ -4150,6 +4300,8 @@
 +
 +               struct nvk_descriptor_state task_desc =
 +                  cmd->state.gfx.descriptors;
++               nvk_descriptor_state_set_root(cmd, &task_desc, draw.draw_index,
++                                             0xffffffffu);
 +               const uint32_t base_wg[3] = { 0, 0, 0 };
 +               const uint32_t group_count[3] = { 0, 0, 0 }; /* patched from GPU */
 +               nvk_descriptor_state_set_root_array(cmd, &task_desc,
