@@ -33,6 +33,11 @@
 #include "vk_meshsharedorder-spv.h"
 #include "vk_meshsharedpartial-spv.h"
 #include "vk_meshsharedatomic-spv.h"
+#include "vk_meshbool-spv.h"
+#include "vk_tasksubgroup-spv.h"
+#include "vk_meshoutpartial-spv.h"
+#include "vk_taskpayloadpartial-spv.h"
+#include "vk_meshpayloadpartial-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -48,6 +53,51 @@ static VkShaderModule make_mod(VkDevice d, const unsigned char *data, size_t len
     VkShaderModule m;
     CHECK(vkCreateShaderModule(d, &ci, NULL, &m));
     return m;
+}
+
+static VkPipeline make_test_pipe(VkDevice dev, VkRenderPass rp,
+                                 VkPipelineLayout layout,
+                                 const VkPipelineShaderStageCreateInfo *stages,
+                                 uint32_t stage_count)
+{
+    VkViewport vp = { 0, 0, W, H, 0, 1 };
+    VkRect2D sc = { { 0, 0 }, { W, H } };
+    VkPipelineViewportStateCreateInfo vci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1, .pViewports = &vp,
+        .scissorCount = 1, .pScissors = &sc,
+    };
+    VkPipelineRasterizationStateCreateInfo rci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = VK_POLYGON_MODE_FILL,
+        .cullMode = VK_CULL_MODE_NONE,
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        .lineWidth = 1.0f,
+    };
+    VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+    VkPipelineColorBlendStateCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .attachmentCount = 1, .pAttachments = &cba,
+    };
+    VkGraphicsPipelineCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount = stage_count, .pStages = stages,
+        .pViewportState = &vci,
+        .pRasterizationState = &rci,
+        .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo) {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+        .pColorBlendState = &bci,
+        .layout = layout, .renderPass = rp,
+    };
+    VkPipeline pipe;
+    VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci,
+                                           NULL, &pipe);
+    if (r != VK_SUCCESS) {
+        fprintf(stderr, "pipeline create failed: %d\n", r);
+        exit(1);
+    }
+    return pipe;
 }
 
 static uint32_t find_memtype(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags want)
@@ -976,6 +1026,75 @@ int main(void)
         }
     }
 
+    /* Mesh-only pipeline exercising scalar bool subgroup capture:
+     * lane-0 read_first_invocation and cross-lane read_invocation
+     * on a bool source, through 32-bit capture slots. */
+    VkPipeline pipe18;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshbool_spv, vk_meshbool_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe18 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
+    /* Task pipeline exercising a native subgroup reduce in the
+     * task-as-compute dispatch; payload 42 only when sum==10. */
+    VkPipeline pipe19;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_tasksubgroup_spv, vk_tasksubgroup_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_taskmesh_mesh_spv, vk_taskmesh_mesh_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe19 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
+    /* Mesh-only pipeline with partial mesh output stores: a full
+     * base color followed by component 0/1 overwrites must merge
+     * with the base for components 2/3. */
+    VkPipeline pipe20;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshoutpartial_spv, vk_meshoutpartial_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe20 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
+    /* Task+mesh pipeline with partial task-payload stores: a full
+     * payload followed by component 0/1 overwrites must merge with
+     * the full payload for components 2/3. */
+    VkPipeline pipe21;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_taskpayloadpartial_spv, vk_taskpayloadpartial_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshpayloadpartial_spv, vk_meshpayloadpartial_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe21 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1180,6 +1299,10 @@ int main(void)
         { "mesh sharedorder 1x1x1", 19, 1 },
         { "mesh sharedpartial 1x1x1", 20, 1 },
         { "mesh sharedatomic 1x1x1", 21, 1 },
+        { "mesh bool subgroup 1x1x1", 22, 1 },
+        { "task subgroup 1x1x1", 23, 1 },
+        { "mesh out partial 1x1x1", 24, 1 },
+        { "task payload partial 1x1x1", 25, 1 },
     };
     int failures = 0;
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
@@ -1207,6 +1330,10 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 25 ? pipe21 :
+                          cases[tc].kind >= 24 ? pipe20 :
+                          cases[tc].kind >= 23 ? pipe19 :
+                          cases[tc].kind >= 22 ? pipe18 :
                           cases[tc].kind >= 21 ? pipe17 :
                           cases[tc].kind >= 20 ? pipe16 :
                           cases[tc].kind >= 19 ? pipe15 :
@@ -1274,6 +1401,15 @@ int main(void)
              * must be present: a single triangle covers ~2080
              * pixels, the union of both covers ~4160. */
             ok = centroid[3] == 255 && covered > 3000;
+        } else if (cases[tc].kind == 24) {
+            /* Base color (0.2,0.4,0.6,1.0) with components 0/1
+             * overwritten by 0.5/0.8; components 2/3 must survive
+             * the partial store merge: (128,204,153,255). */
+            ok = centroid[3] == 255 &&
+                 centroid[0] >= 120 && centroid[0] <= 136 &&
+                 centroid[1] >= 196 && centroid[1] <= 212 &&
+                 centroid[2] >= 145 && centroid[2] <= 161 &&
+                 covered > 1000;
         } else {
             /* Centroid pixel (106,106) has barycentric weights
              * ~(0.34,0.66,0) over tids (0,1,2), so red ~169. */

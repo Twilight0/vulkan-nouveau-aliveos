@@ -3,7 +3,7 @@
 pkgname=vulkan-nouveau-aliveos
 epoch=1
 pkgver=26.3.2
-pkgrel=58
+pkgrel=59
 pkgdesc="Open-source Vulkan driver for NVIDIA GPUs (AliveOS NVK / Fermi research fork)"
 url="https://github.com/Twilight0/vulkan-nouveau-aliveos"
 arch=('x86_64')
@@ -190,7 +190,7 @@ sha256sums=('a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d'
             'baaf88eebc1fb4156d413bd989eb6bd0a62347f41168845c4b6d07beae24e2c0'
             '147ed02135c4db04cac6d9468a8921818f37c9b949d823e8f1347f5651cb97ae'
             '8866f61a0c530804ca64c1368eb0995a4c4c6936669fa6dc6e66729a113eb822'
-            '7bec43a072429c258639cec112b6643c1e3ad4b63de34cade37c6942bda10a6f'
+            '0c3595053a3665b2009d11dda07c3400d846cabf520add1ceddda5fd467a35b8'
             'b8aa498d22c9bbaf482329839bc5620c46be275a19a812e9a22a2b07529a642a'
             '67914ab451f3bfd2e69e5e9d2ef3858484e7074d63f204fd166ec391b54de21d'
             'ed646292ffc8188ef8ea4d1e0e0150fb15a5c2e12ad9b8fc191ae7a8a7f3c4b9'

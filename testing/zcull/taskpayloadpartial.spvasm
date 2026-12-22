@@ -1,0 +1,70 @@
+; Task shader exercising partial task-payload stores: lane 0
+; stores a full payload (1,2,3,4), a release barrier flushes it,
+; then lane 0 overwrites components 0 and 1 with 10 and 20.  The
+; component stores combine into a partial vec4 store, so the
+; unwritten components 2 and 3 must be read-modify-written from
+; the full payload.  The mesh shader checks (10,20,3,4).
+; Hand-written because the system glslang segfaults on mesh shaders.
+               OpCapability MeshShadingEXT
+               OpExtension "SPV_EXT_mesh_shader"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint TaskEXT %main "main" %gl_LocalInvocationID %outPayload
+               OpExecutionMode %main LocalSize 4 1 1
+               OpSource GLSL 450
+               OpSourceExtension "GL_EXT_mesh_shader"
+               OpName %main "main"
+               OpName %gl_LocalInvocationID "gl_LocalInvocationID"
+               OpName %outPayload "outPayload"
+               OpDecorate %gl_LocalInvocationID BuiltIn LocalInvocationId
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+       %v4uint = OpTypeVector %uint 4
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_LocalInvocationID = OpVariable %_ptr_Input_v3uint Input
+     %uint_0 = OpConstant %uint 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+       %bool = OpTypeBool
+%_ptr_Workgroup_v4uint = OpTypePointer TaskPayloadWorkgroupEXT %v4uint
+%_ptr_Workgroup_uint = OpTypePointer TaskPayloadWorkgroupEXT %uint
+ %outPayload = OpVariable %_ptr_Workgroup_v4uint TaskPayloadWorkgroupEXT
+     %uint_1 = OpConstant %uint 1
+     %uint_2 = OpConstant %uint 2
+     %uint_3 = OpConstant %uint 3
+     %uint_4 = OpConstant %uint 4
+    %uint_10 = OpConstant %uint 10
+    %uint_20 = OpConstant %uint 20
+      %uint_8 = OpConstant %uint 8
+     %uint_4w = OpConstant %uint 4
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_4w %uint_1 %uint_1
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+         %12 = OpAccessChain %_ptr_Input_uint %gl_LocalInvocationID %uint_0
+         %13 = OpLoad %uint %12
+         %15 = OpIEqual %bool %13 %uint_0
+               OpSelectionMerge %m0 None
+               OpBranchConditional %15 %b0 %m0
+         %b0 = OpLabel
+         %pv = OpCompositeConstruct %v4uint %uint_1 %uint_2 %uint_3 %uint_4
+               OpStore %outPayload %pv
+               OpBranch %m0
+         %m0 = OpLabel
+               OpControlBarrier %uint_3 %uint_3 %uint_8
+               OpSelectionMerge %m1 None
+               OpBranchConditional %15 %b1 %m1
+         %b1 = OpLabel
+        %p0 = OpAccessChain %_ptr_Workgroup_uint %outPayload %uint_0
+               OpStore %p0 %uint_10
+        %p1 = OpAccessChain %_ptr_Workgroup_uint %outPayload %uint_1
+               OpStore %p1 %uint_20
+               OpBranch %m1
+         %m1 = OpLabel
+               OpSelectionMerge %m2 None
+               OpBranchConditional %15 %b2 %m2
+         %b2 = OpLabel
+               OpEmitMeshTasksEXT %uint_1 %uint_1 %uint_1 %outPayload
+         %m2 = OpLabel
+               OpReturn
+               OpFunctionEnd

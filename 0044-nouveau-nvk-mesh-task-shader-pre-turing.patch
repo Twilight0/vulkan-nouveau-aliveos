@@ -30,6 +30,8 @@
 # the current index) or, for larger grids, a single slot-0
 # draw.  Mesh-only pipelines keep the phase-1/2 recording.
 #
+# Task-shader subgroup ops execute natively in the
+# task-as-compute dispatch and are passed through unchanged.
 #
 # Mesh user shared variables are staged in the scratch staging
 # region (GS cannot use shared memory on pre-Turing hardware):
@@ -42,11 +44,17 @@
 # producers precede consumers in thread order (the usual
 # thread-0-produces-then-barrier pattern).
 #
+# Partial vector mesh output and task-payload stores merge
+# against the current scratch slot contents (read-modify-write)
+# instead of leaving the pipeline untransformed.
+#
 # Lane-0 subgroup reads (read_first_invocation and
 # read_invocation with a constant lane 0) are supported by
 # capturing lane 0's value into a per-site scratch slot on the
 # lane-0 iteration of the serial loop and reading it back on
-# every lane; other subgroup ops still bail.
+# every lane.  Scalar bool sources and results round-trip
+# through a 32-bit scratch slot (zero-extended on store,
+# compared against zero on load).
 #
 # elect and first_invocation capture the first active lane
 # reaching the site (per-site scratch flag, zeroed in the GS
@@ -55,27 +63,58 @@
 # reinterpretations and only adjust the walking type.
 #
 # Cross-lane subgroup ops (shuffle family, read_invocation,
-# quad broadcast/swap/vote, ballot, vote_any/all, reduce and
-# scans) run the serial loop twice: pass 0 captures each
+# quad broadcast/swap/vote, ballot, vote_any/all, rotate, reduce
+# and scans) run the serial loop twice: pass 0 captures each
 # site's per-lane source values into scratch arrays with mesh
 # output stores suppressed, pass 1 computes results from the
-# capture arrays.  This is restricted to shaders where capture
-# sites are top-level (not in conditional/loop CF), there are
-# no user shared vars or deref atomics, and reduce/scan ops
-# are scalar 32-bit in a supported op.
+# capture arrays.  Scalar bool sources use the same 32-bit
+# scratch slots.  Capture sites inside loops use
+# iteration-indexed capture arrays (trip-capped; overflow
+# suppresses the emit phase); vector and 64-bit values and
+# cluster sizes are supported by the reduce/scan folds.
 #
-# Capture sites may now sit inside conditional branches when
-# no branch or loop-exit condition depends on a subgroup
-# result (SSA taint through uses and local vars), and reduce/
-# scan folds are unrolled over capture arrays supporting
-# vector and 64-bit values plus cluster sizes.
+# Capture sites may sit inside conditional branches when no
+# branch or loop-exit condition depends on a subgroup result
+# (SSA taint through uses and local vars).  Shared stores and
+# integer shared atomics are suppressed in the capture pass so
+# user shared variables can combine with subgroup capture
+# (cross-thread ordering is captured per barrier phase; partial
+# shared stores read-modify-write and track per-component
+# ownership; shared atomics execute on per-lane capture slots
+# and mirror back to the live variable).
+#
+#
+# Shared atomics under shared capture execute on the
+# per-lane capture slot (initialized from the previous
+# phase image, or the live slot at phase 0, on first access
+# in a phase) in both passes, with the compute pass mirroring
+# the slot back to the live variable; repeated capture
+# passes re-initialize the slot so atomics apply exactly
+# once per phase.
+#
+# Shared atomics under shared capture execute on the
+# per-lane capture slot (initialized from the previous
+# phase image, or the live slot at phase 0, on first access
+# in a phase) in both passes, with the compute pass mirroring
+# the slot back to the live variable; repeated capture
+# passes re-initialize the slot so atomics apply exactly
+# once per phase.
+#
+# Shared atomics under shared capture execute on the
+# per-lane capture slot (initialized from the previous
+# phase image, or the live slot at phase 0, on first access
+# in a phase) in both passes, with the compute pass mirroring
+# the slot back to the live variable; repeated capture
+# passes re-initialize the slot so atomics apply exactly
+# once per phase.
 # taskShader is advertised on MAXWELL_A+ (gated to
 # MAXWELL_A..<TURING_A like meshShader; Turing keeps its
-# hardware path).  Unsupported shapes (subgroup ops in task or
-# mesh, task_payload atomic intrinsics, direct
-# load/store_task_payload intrinsics, partial payload writes,
-# payloads larger than the 48K scratch region, mesh user shared
-# variables) leave the pipeline untransformed, exactly as in
+# hardware path).  Unsupported shapes (subgroup ops outside the
+# supported capture forms, float shared atomics under capture,
+# task_payload atomic intrinsics, direct
+# load/store_task_payload intrinsics, payloads larger than the
+# 48K scratch region, and configurations exceeding the staging
+# budget) leave the pipeline untransformed, exactly as in
 # phases 1-2.  No new driver logging.
 #
 --- a/src/vulkan/runtime/vk_pipeline.c
@@ -741,7 +780,7 @@
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
     }
-@@ -2704,24 +3315,244 @@
+@@ -2704,24 +3315,249 @@
         nir_instr_type_phi)
        return VK_SUCCESS;
  
@@ -764,12 +803,12 @@
 +                  continue;
 +               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
 +               const char *name = nir_intrinsic_infos[intr->intrinsic].name;
-+               /* Lane-0 reads (which executes first in the serial
++               /* Lane-0 reads (which execute first in the serial
 +                * loop) and first-active captures are handled in
 +                * the rewrite.  Cross-lane ops go through the
-+                * two-pass capture below.  Bool sources (other
-+                * than ballot predicates) do not survive the global
-+                * load/store round trip and bail. */
++                * two-pass capture below.  Scalar bool sources
++                * round-trip through 32-bit capture slots; wider
++                * sub-byte sources bail. */
 +               if (strcmp(name, "elect") == 0 ||
 +                   strcmp(name, "first_invocation") == 0) {
 +                  if (!is_entry)
@@ -777,7 +816,10 @@
 +                  continue;
 +               }
 +               if (strcmp(name, "read_first_invocation") == 0) {
-+                  if (!is_entry || intr->src[0].ssa->bit_size < 8)
++                  nir_def *src = intr->src[0].ssa;
++                  if (!is_entry ||
++                      (src->bit_size < 8 &&
++                       !(src->bit_size == 1 && src->num_components == 1)))
 +                     return VK_SUCCESS;
 +                  continue;
 +               }
@@ -813,7 +855,9 @@
 +                             strcmp(name, "vote_all") &&
 +                             strcmp(name, "quad_vote_any") &&
 +                             strcmp(name, "quad_vote_all")) {
-+                     if (intr->src[0].ssa->bit_size < 8)
++                     nir_def *src = intr->src[0].ssa;
++                     if (src->bit_size < 8 &&
++                         !(src->bit_size == 1 && src->num_components == 1))
 +                        return VK_SUCCESS;
 +                  }
 +                  capture_present = true;
@@ -874,8 +918,8 @@
 +                   aop == nir_atomic_op_fmin || aop == nir_atomic_op_fmax)
 +                  return VK_SUCCESS;
 +            }
-          }
-       }
++         }
++      }
 +      {
 +         unsigned ninstr = 0;
 +         nir_foreach_block(block, mesh_impl)
@@ -927,7 +971,7 @@
 +                     bad = true;
 +               }
 +            }
-+         }
+          }
 +         ralloc_free(taint.defs);
 +         ralloc_free(taint.vars);
 +         if (bad)
@@ -950,7 +994,7 @@
 +      for (uint32_t i = 0; i < compile_info->stage_count; i++) {
 +         if (compile_info->stages[i].stage == MESA_SHADER_TASK)
 +            task_idx0 = i;
-+      }
+       }
 +      if (task_idx0 < 0 ||
 +          compile_info->stages[task_idx0].precomp == NULL) {
 +         ralloc_free(mesh_nir);
@@ -996,7 +1040,7 @@
     }
  
     nir_shader *nir = nir_shader_clone(NULL, mesh_nir);
-@@ -2755,9 +3586,10 @@
+@@ -2755,9 +3591,10 @@
        pair->per_primitive = var->data.per_primitive;
        pair->is_indices =
           var->data.location == VARYING_SLOT_PRIMITIVE_INDICES;
@@ -1009,7 +1053,7 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2802,18 +3634,189 @@
+@@ -2802,18 +3639,189 @@
        }
        pair_count++;
     }
@@ -1199,7 +1243,7 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2827,6 +3830,461 @@
+@@ -2827,6 +3835,473 @@
              nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
  
              switch (intr->intrinsic) {
@@ -1254,7 +1298,11 @@
 +            case nir_intrinsic_quad_swap_diagonal:
 +            case nir_intrinsic_rotate: {
 +               nir_def *value = intr->src[0].ssa;
-+               unsigned elem_B = value->num_components * (value->bit_size / 8);
++               const bool capture_bool = value->bit_size == 1;
++               const unsigned capture_bits = capture_bool ? 32 : value->bit_size;
++               nir_def *capture_val =
++                  capture_bool ? nir_b2i32(&b, value) : value;
++               unsigned elem_B = value->num_components * (capture_bits / 8);
 +               unsigned trip = 1;
 +               if (emu_ptr_in_list(block, (void **)loop_blocks,
 +                                   loop_block_count) &&
@@ -1298,7 +1346,7 @@
 +                  store_off = nir_iadd(&b, store_off,
 +                     nir_imul_imm(&b, nir_u2u64(&b, iter_idx), elem_B));
 +               nir_push_if(&b, is_capture);
-+               nir_store_global(&b, value,
++               nir_store_global(&b, capture_val,
 +                                nir_iadd(&b, site_base, store_off),
 +                                .align_mul = 16);
 +               nir_pop_if(&b, NULL);
@@ -1362,9 +1410,11 @@
 +                  load_off = nir_iadd(&b, load_off,
 +                     nir_imul_imm(&b, nir_u2u64(&b, iter_idx), elem_B));
 +               nir_def *val = nir_load_global(
-+                  &b, value->num_components, value->bit_size,
++                  &b, value->num_components, capture_bits,
 +                  nir_iadd(&b, site_base, load_off),
 +                  .align_mul = 16);
++               if (capture_bool)
++                  val = nir_ine_imm(&b, val, 0);
 +               nir_def_replace(&intr->def,
 +                               nir_bcsel(&b, is_capture, value, val));
 +               break;
@@ -1636,8 +1686,12 @@
 +                * its value in a per-site scratch slot on the lane-0
 +                * iteration and read it back on every lane. */
 +               nir_def *value = intr->src[0].ssa;
++               const bool capture_bool = value->bit_size == 1;
++               const unsigned capture_bits = capture_bool ? 32 : value->bit_size;
++               nir_def *capture_val =
++                  capture_bool ? nir_b2i32(&b, value) : value;
 +               unsigned site_size = align(
-+                  value->num_components * (value->bit_size / 8), 16);
++                  value->num_components * (capture_bits / 8), 16);
 +               unsigned site_off =
 +                  (have_task_stage ? EMU_SCRATCH_STAGING_OFF : 0) +
 +                  scratch_total_B;
@@ -1650,18 +1704,20 @@
 +               nir_def *addr = nir_iadd_imm(
 +                  &b, nir_load_mesh_scratch_address(&b), site_off);
 +               nir_push_if(&b, nir_ieq_imm(&b, nir_load_var(&b, tid_var), 0));
-+               nir_store_global(&b, value, addr, .align_mul = 16);
++               nir_store_global(&b, capture_val, addr, .align_mul = 16);
 +               nir_pop_if(&b, NULL);
 +               nir_def *val = nir_load_global(
-+                  &b, value->num_components, value->bit_size, addr,
++                  &b, value->num_components, capture_bits, addr,
 +                  .align_mul = 16);
++               if (capture_bool)
++                  val = nir_ine_imm(&b, val, 0);
 +               nir_def_replace(&intr->def, val);
 +               break;
 +            }
              case nir_intrinsic_load_local_invocation_id:
                 nir_def_replace(&intr->def,
                                 emu_local_id_vec(&b, nir_load_var(&b, tid_var),
-@@ -2836,6 +4294,14 @@
+@@ -2836,6 +4311,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -1676,7 +1732,7 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +4358,376 @@
+@@ -2892,10 +4375,376 @@
                       break;
                    }
                 }
@@ -2057,21 +2113,50 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2909,7 +4741,13 @@
-                      ralloc_free(nir);
-                      return VK_SUCCESS;
-                   }
+@@ -2903,13 +4752,37 @@
+                if (is_store) {
+                   unsigned mask = nir_intrinsic_write_mask(intr);
+                   nir_def *value = intr->src[1].ssa;
++                  bool partial = false;
+                   if (mask != BITFIELD_MASK(value->num_components)) {
+-                     /* Partial writes would need read-modify-write;
+-                      * out of scope for phase 1. */
+-                     ralloc_free(nir);
+-                     return VK_SUCCESS;
++                     if (value->bit_size < 8) {
++                        ralloc_free(nir);
++                        return VK_SUCCESS;
++                     }
++                     /* Partial mesh output / payload writes merge
++                      * against the current scratch slot contents. */
++                     nir_def *old = nir_load_global(
++                        &b, value->num_components, value->bit_size, addr,
++                        .align_mul = 4);
++                     nir_def *comps[4];
++                     for (unsigned c = 0; c < value->num_components; c++) {
++                        comps[c] = (mask & (1u << c)) ?
++                           nir_channel(&b, value, c) :
++                           nir_channel(&b, old, c);
++                     }
++                     value = value->num_components == 1 ? comps[0] :
++                              nir_vec(&b, comps, value->num_components);
++                     partial = true;
++                  }
 +                  if (capture_needed) {
 +                     nir_push_if(&b, nir_ieq_imm(
 +                        &b, nir_load_var(&b, capture_var), 0));
-+                  }
-                   nir_store_global(&b, value, addr);
+                   }
+-                  nir_store_global(&b, value, addr);
++                  if (partial)
++                     nir_store_global(&b, value, addr, .align_mul = 4);
++                  else
++                     nir_store_global(&b, value, addr);
 +                  if (capture_needed)
 +                     nir_pop_if(&b, NULL);
                    nir_instr_remove(&intr->instr);
                 } else {
                    const struct glsl_type *t = orig->type;
-@@ -2921,12 +4759,212 @@
+@@ -2921,12 +4794,212 @@
                 }
                 break;
              }
@@ -2284,7 +2369,7 @@
                 nir_instr_remove(&intr->instr);
                 break;
              default:
-@@ -2936,6 +4974,10 @@
+@@ -2936,6 +5009,10 @@
        }
     }
  
@@ -2295,7 +2380,7 @@
     /* Wrap the body in the per-thread loop: extract the original
      * body, emit loop head, reinsert the body inside the loop. */
     nir_builder b = nir_builder_create(impl);
-@@ -2944,9 +4986,51 @@
+@@ -2944,9 +5021,51 @@
     nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
                                          nir_after_impl(impl));
     b.cursor = junction;
@@ -2347,7 +2432,7 @@
     nir_loop *loop = nir_push_loop(&b);
     nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
                                  total_threads));
-@@ -2954,8 +5038,20 @@
+@@ -2954,8 +5073,20 @@
     nir_store_var(&b, tid_var,
                   nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
     nir_pop_loop(&b, loop);
@@ -2370,7 +2455,7 @@
     {
        nir_def *vc = nir_umin_imm(&b, nir_load_var(&b, vert_count_var),
                                   max_verts_out);
-@@ -3045,6 +5141,8 @@
+@@ -3045,6 +5176,8 @@
                      0x1);
        nir_pop_loop(&b, loop2);
     }
@@ -2379,7 +2464,7 @@
  
     /* The original mesh output variables are now dead (all accesses
      * redirected to scratch); DCE their remaining deref chains and
-@@ -3052,6 +5150,11 @@
+@@ -3052,6 +5185,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -2391,7 +2476,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +5171,8 @@
+@@ -3068,7 +5206,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -2401,7 +2486,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +5299,302 @@
+@@ -3195,6 +5334,298 @@
        }
     }
  
@@ -2470,11 +2555,7 @@
 +                        nir_instr_as_intrinsic(instr);
 +                     const char *name =
 +                        nir_intrinsic_infos[intr->intrinsic].name;
-+                     if (strstr(name, "subgroup") ||
-+                         strstr(name, "shuffle") || strstr(name, "ballot") ||
-+                         strstr(name, "read_invocation") ||
-+                         strstr(name, "quad") ||
-+                         strcmp(name, "load_task_payload") == 0 ||
++                     if (strcmp(name, "load_task_payload") == 0 ||
 +                         strcmp(name, "store_task_payload") == 0 ||
 +                         strcmp(name, "task_payload_atomic") == 0 ||
 +                         strcmp(name, "task_payload_atomic_swap") == 0)
