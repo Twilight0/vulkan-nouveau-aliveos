@@ -93,9 +93,9 @@
 # once per phase.
 #
 # Mesh scratch is a dedicated 128K cmd-pool allocation sized via
-# nvk_cmd_buffer_alloc_mem_size: 16K header (dims slots at +16
-# and param structs at +8192, 511 per-launch draws), payload
-# slots 48K at +16384, and a 60K staging budget covering the
+# nvk_cmd_buffer_alloc_mem_size: 32K header (dims slots at +16
+# and param structs at +16384, 1023 per-launch draws), payload
+# slots 32K at +32768, and a 60K staging budget covering the
 # advertised maxMeshOutputMemorySize (32K) plus
 # maxMeshSharedMemorySize (28K).  Per-variable arrays on both the mesh and task sides are
 # sized from NIR counts instead of fixed caps; task payload
@@ -107,6 +107,16 @@
 # launch's scratch slot (capture combinations bail in the
 # pre-scan), and per-vertex structs may carry a gl_PointSize
 # float field emitted to its own GS output.
+#
+# Chained subgroup capture (a capture source derived from
+# another subgroup result) runs extra passes: each capture
+# site gets a depth from a taint-style fixpoint and captures
+# in passes <= depth, computing afterwards; chains combined
+# with user shared vars or deeper than 4 levels bail.
+# Per-primitive outputs are rewritten before every emitted
+# vertex (a single store before the loop only reaches the
+# first vertex's snapshot on SM50), and per-primitive struct
+# outputs with one vector field read the field via emit_type.
 #
 # taskShader is advertised on MAXWELL_A+ (gated to
 # MAXWELL_A..<TURING_A like meshShader; Turing keeps its
@@ -174,28 +184,28 @@
        } else if (f->deref_type == nir_deref_type_struct) {
           addr = nir_iadd_imm(b, addr,
                               emu_struct_field_offset_B(cur_type,
-@@ -2640,6 +2659,603 @@
+@@ -2640,6 +2659,792 @@
     return nir_vec3(b, x, y, z);
  }
  
 +/* Emulated task+mesh scratch layout (single cmd-pool allocation,
 + * NVK_MESH_SCRATCH_SIZE = 128K in nvk_cmd_draw.c):
-+ * [0..16) atomic launched-workgroup total, [16..8192) per-task-
-+ * workgroup launch dims slots (16B each), [8192..16384) per-launch
-+ * draw parameter structs, [16384..65536) payload slots (one per
++ * [0..16) atomic launched-workgroup total, [16..16384) per-task-
++ * workgroup launch dims slots (16B each), [16384..32768) per-launch
++ * draw parameter structs, [32768..65536) payload slots (one per
 + * task workgroup), [65536..126976) mesh staging slots (mesh
 + * outputs + mesh-local user shared vars).  The 60K staging budget
 + * covers the advertised maxMeshOutputMemorySize (32K) plus
 + * maxMeshSharedMemorySize (28K). */
 +#define EMU_SCRATCH_DIMS_OFF 16u
-+#define EMU_SCRATCH_PAYLOAD_OFF 16384u
-+#define EMU_SCRATCH_PAYLOAD_CAP_B (48u * 1024u)
++#define EMU_SCRATCH_PAYLOAD_OFF 32768u
++#define EMU_SCRATCH_PAYLOAD_CAP_B (32u * 1024u)
 +#define EMU_SCRATCH_STAGING_OFF (EMU_SCRATCH_PAYLOAD_OFF + EMU_SCRATCH_PAYLOAD_CAP_B)
 +#define EMU_SCRATCH_STAGING_BUDGET_B (60u * 1024u)
-+/* Per-launch param structs live at +8192 (16 B each); dims slots
-+ * at +16 (16 B each) therefore fit 511 launches before the two
-+ * regions meet at +8192/+16384. */
-+#define EMU_SCRATCH_PARAM_OFF 8192u
++/* Per-launch param structs live at +16384 (16 B each); dims
++ * slots at +16 (16 B each) therefore fit 1023 launches before
++ * the two regions meet at +16384/+32768. */
++#define EMU_SCRATCH_PARAM_OFF 16384u
 +
 +static nir_def *
 +emu_scratch_addr_from_base(nir_builder *b, nir_def *addr,
@@ -502,6 +512,195 @@
 +   emu_taint_propagate(impl, t);
 +}
 +
++/* Per-capture-site depths for chained capture support: a
++ * site's depth is 0 when its source does not derive from any
++ * subgroup result, else one more than the producing site's
++ * level.  The rewrite runs max_level + 1 passes; in pass p a
++ * site with depth d captures when p <= d and computes from its
++ * capture array when p > d, so chained sites re-capture once
++ * their producers compute correctly.  Sites are enumerated in
++ * reverse traversal order, matching the rewrite loop. */
++struct emu_def_level {
++   nir_def *def;
++   int level;
++};
++struct emu_var_level {
++   nir_variable *var;
++   int level;
++};
++static int
++emu_def_level_of(const struct emu_def_level *map, unsigned count,
++                 nir_def *def)
++{
++   for (unsigned i = 0; i < count; i++)
++      if (map[i].def == def)
++         return map[i].level;
++   return -1;
++}
++static bool
++emu_map_set_level(struct emu_def_level *map, unsigned *count,
++                  unsigned cap, nir_def *def, int level)
++{
++   if (def == NULL || level < 0)
++      return false;
++   for (unsigned i = 0; i < *count; i++) {
++      if (map[i].def == def) {
++         if (level > map[i].level) {
++            map[i].level = level;
++            return true;
++         }
++         return false;
++      }
++   }
++   if (*count >= cap)
++      return false;
++   map[*count].def = def;
++   map[*count].level = level;
++   (*count)++;
++   return true;
++}
++static bool
++emu_var_set_level(struct emu_var_level *map, unsigned *count,
++                  unsigned cap, nir_variable *var, int level)
++{
++   if (var == NULL || level < 0)
++      return false;
++   for (unsigned i = 0; i < *count; i++) {
++      if (map[i].var == var) {
++         if (level > map[i].level) {
++            map[i].level = level;
++            return true;
++         }
++         return false;
++      }
++   }
++   if (*count >= cap)
++      return false;
++   map[*count].var = var;
++   map[*count].level = level;
++   (*count)++;
++   return true;
++}
++struct emu_level_ctx {
++   struct emu_def_level *map;
++   unsigned count;
++   int max_level;
++};
++static bool
++emu_level_max_src_cb(nir_src *src, void *state)
++{
++   struct emu_level_ctx *ctx = state;
++   int l = emu_def_level_of(ctx->map, ctx->count, src->ssa);
++   if (l > ctx->max_level)
++      ctx->max_level = l;
++   return true;
++}
++static void
++emu_capture_depths(nir_function_impl *impl, void *mem_ctx,
++                   unsigned **depths_out, unsigned *count_out,
++                   unsigned *max_level_out)
++{
++   unsigned ninstr = 0;
++   nir_foreach_block(block, impl)
++      nir_foreach_instr(instr, block)
++         ninstr++;
++   const unsigned cap = ninstr + 16;
++   struct emu_def_level *map =
++      ralloc_array(NULL, struct emu_def_level, cap);
++   struct emu_var_level *vmap =
++      ralloc_array(NULL, struct emu_var_level, cap);
++   unsigned count = 0, vcount = 0;
++   bool changed = true;
++   unsigned iter = 0;
++   while (changed && iter++ < cap) {
++      changed = false;
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            nir_def *def = emu_instr_def(instr);
++            if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               const char *name =
++                  nir_intrinsic_infos[intr->intrinsic].name;
++               if (emu_is_capture_op(name)) {
++                  int sl = emu_def_level_of(map, count, intr->src[0].ssa);
++                  if (emu_map_set_level(map, &count, cap, def,
++                                        (sl < 0 ? 0 : sl) + 1))
++                     changed = true;
++                  continue;
++               }
++               if (!strcmp(name, "read_first_invocation")) {
++                  int sl = emu_def_level_of(map, count, intr->src[0].ssa);
++                  if (emu_map_set_level(map, &count, cap, def, sl))
++                     changed = true;
++                  continue;
++               }
++               if (!strcmp(name, "elect") ||
++                   !strcmp(name, "first_invocation")) {
++                  continue; /* pass-independent results */
++               }
++               if (intr->intrinsic == nir_intrinsic_store_deref) {
++                  nir_variable *var = nir_deref_instr_get_variable(
++                     nir_src_as_deref(intr->src[0]));
++                  int sl = emu_def_level_of(map, count, intr->src[1].ssa);
++                  if (emu_var_set_level(vmap, &vcount, cap, var, sl))
++                     changed = true;
++                  continue;
++               }
++               if (intr->intrinsic == nir_intrinsic_load_deref) {
++                  nir_variable *var = nir_deref_instr_get_variable(
++                     nir_src_as_deref(intr->src[0]));
++                  int vl = -1;
++                  for (unsigned i = 0; i < vcount; i++)
++                     if (vmap[i].var == var)
++                        vl = vmap[i].level;
++                  if (emu_map_set_level(map, &count, cap, def, vl))
++                     changed = true;
++                  continue;
++               }
++            }
++            if (def == NULL)
++               continue;
++            struct emu_level_ctx ctx = { .map = map, .count = count,
++                                         .max_level = -1 };
++            nir_foreach_src(instr, emu_level_max_src_cb, &ctx);
++            if (emu_map_set_level(map, &count, cap, def, ctx.max_level))
++               changed = true;
++         }
++      }
++   }
++   unsigned depth_count = 0, max_level = 0;
++   nir_foreach_block_reverse_safe(block, impl) {
++      nir_foreach_instr_reverse_safe(instr, block) {
++         if (instr->type == nir_instr_type_intrinsic &&
++             emu_is_capture_op(nir_intrinsic_infos[
++                nir_instr_as_intrinsic(instr)->intrinsic].name))
++            depth_count++;
++      }
++   }
++   unsigned *depths =
++      ralloc_array(mem_ctx, unsigned, MAX2(depth_count, 1u));
++   unsigned idx = 0;
++   nir_foreach_block_reverse_safe(block, impl) {
++      nir_foreach_instr_reverse_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++         if (!emu_is_capture_op(nir_intrinsic_infos[intr->intrinsic].name))
++            continue;
++         int sl = emu_def_level_of(map, count, intr->src[0].ssa);
++         depths[idx++] = sl < 0 ? 0 : (unsigned)sl;
++         int rl = emu_def_level_of(map, count, &intr->def);
++         if (rl > (int)max_level)
++            max_level = rl;
++      }
++   }
++   ralloc_free(map);
++   ralloc_free(vmap);
++   *depths_out = depths;
++   *count_out = depth_count;
++   *max_level_out = max_level;
++}
++
 +static bool
 +emu_tainted_cf_condition(struct exec_list *list, struct emu_taint *t)
 +{
@@ -778,7 +977,7 @@
  static VkResult
  vk_graphics_pipeline_emulate_mesh_with_gs(
     struct vk_device *device,
-@@ -2651,9 +3267,10 @@
+@@ -2651,9 +3456,10 @@
        return VK_SUCCESS;
  
     int mesh_idx = -1;
@@ -790,7 +989,7 @@
        if (compile_info->stages[i].stage == MESA_SHADER_MESH)
           mesh_idx = i;
     }
-@@ -2704,60 +3321,317 @@
+@@ -2704,60 +3510,318 @@
         nir_instr_type_phi)
        return VK_SUCCESS;
  
@@ -987,17 +1186,18 @@
 +            ralloc_free(staint.vars);
 +         }
 +         if (!bad) {
-+            nir_foreach_block(block, mesh_impl) {
-+               nir_foreach_instr(instr, block) {
-+                  if (instr->type != nir_instr_type_intrinsic)
-+                     continue;
-+                  nir_intrinsic_instr *intr =
-+                     nir_instr_as_intrinsic(instr);
-+                  if (emu_is_capture_op(nir_intrinsic_infos[intr->intrinsic].name) &&
-+                      emu_taint_has_def(&taint, intr->src[0].ssa))
-+                     bad = true;
-+               }
-+            }
++            /* Chained capture (a capture source derived from
++             * another subgroup result) is supported by extra
++             * passes (see emu_capture_depths), except combined
++             * with user shared vars, whose capture machinery
++             * assumes exactly the capture/compute pass split.
++             * Excessively deep chains bail. */
++            unsigned *depths = NULL, depth_count = 0, max_level = 0;
++            emu_capture_depths(mesh_impl, NULL, &depths, &depth_count,
++                               &max_level);
++            ralloc_free(depths);
++            if (max_level > 4 || (max_level > 1 && shared_var_count > 0))
++               bad = true;
 +         }
 +         ralloc_free(taint.defs);
 +         ralloc_free(taint.vars);
@@ -1131,12 +1331,35 @@
           ralloc_free(nir);
           return VK_SUCCESS;
        }
-@@ -2778,8 +3652,23 @@
+@@ -2777,9 +3841,45 @@
+       const struct glsl_type *elem = glsl_get_array_element(var->type);
        pair->elem_stride_B = align(emu_type_size_B(elem),
                                    emu_type_align_B(elem));
-       if (glsl_type_is_struct(elem)) {
+-      if (glsl_type_is_struct(elem)) {
 -         /* Only bare gl_Position per-vertex structs in phase 1. */
 -         if (pair->per_primitive || glsl_get_length(elem) != 1 ||
++      if (glsl_type_is_struct(elem) && pair->per_primitive) {
++         /* Per-primitive struct with a single vector field:
++          * emit reads the field through emit_type. */
++         if (glsl_get_length(elem) != 1 ||
++             !glsl_type_is_vector(glsl_get_struct_field(elem, 0)) ||
++             glsl_get_vector_elements(glsl_get_struct_field(elem, 0)) != 4) {
++            ralloc_free(nir);
++            return VK_SUCCESS;
++         }
++         pair->emit_type = glsl_get_struct_field(elem, 0);
++         nir_variable *gs_var = nir_variable_create(
++            nir, nir_var_shader_out, pair->emit_type, var->name);
++         gs_var->data = var->data;
++         gs_var->data.mode = nir_var_shader_out;
++         gs_var->data.per_primitive = false;
++         /* The value is stored once before the vertex emit loop
++          * and is constant across the primitive's vertices, so
++          * smooth interpolation yields the same result; flat
++          * GS outputs take a different (broken on SM50) path. */
++         gs_var->data.interpolation = INTERP_MODE_SMOOTH;
++         pair->gs_var = gs_var;
++      } else if (glsl_type_is_struct(elem)) {
 +         /* Per-vertex structs: bare gl_Position, optionally with
 +          * a gl_PointSize float field (second pair entry whose
 +          * emit reads the field offset; stores already land
@@ -1157,7 +1380,7 @@
               !glsl_type_is_vector(glsl_get_struct_field(elem, 0)) ||
               glsl_get_vector_elements(glsl_get_struct_field(elem, 0)) != 4) {
              ralloc_free(nir);
-@@ -2792,6 +3681,21 @@
+@@ -2792,6 +3892,21 @@
           pos_var->data.location = VARYING_SLOT_POS;
           pos_var->data.driver_location = VARYING_SLOT_POS;
           pair->gs_var = pos_var;
@@ -1179,7 +1402,7 @@
        } else {
           nir_variable *gs_var = nir_variable_create(nir, nir_var_shader_out,
                                                      elem, var->name);
-@@ -2802,18 +3706,189 @@
+@@ -2802,18 +3917,197 @@
        }
        pair_count++;
     }
@@ -1266,6 +1489,14 @@
 +               capture_needed = true;
 +         }
 +      }
++   }
++   unsigned *capture_depths = NULL;
++   unsigned capture_depth_count = 0;
++   unsigned capture_max_level = 0;
++   unsigned capture_site_idx = 0;
++   if (capture_needed) {
++      emu_capture_depths(impl, nir, &capture_depths,
++                         &capture_depth_count, &capture_max_level);
 +   }
     nir_variable *vert_count_var =
        nir_local_variable_create(impl, glsl_uint_type(), "emu_vert_count");
@@ -1369,7 +1600,7 @@
     /* Rewrite the mesh body: synthetic thread/workgroup ids, mesh
      * outputs redirected to the scratch buffer, counts captured,
      * barriers dropped (the body runs serially in the loop below). */
-@@ -2827,6 +3902,473 @@
+@@ -2827,6 +4121,491 @@
              nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
  
              switch (intr->intrinsic) {
@@ -1459,8 +1690,14 @@
 +                  return VK_SUCCESS;
 +               }
 +               nir_def *tid = nir_load_var(&b, tid_var);
-+               nir_def *is_capture = nir_ine_imm(
-+                  &b, nir_load_var(&b, capture_var), 0);
++               unsigned capture_depth = 0;
++               if (capture_depths != NULL &&
++                   capture_site_idx < capture_depth_count)
++                  capture_depth = capture_depths[capture_site_idx];
++               capture_site_idx++;
++               nir_def *is_capture = nir_ule_imm(
++                  &b, nir_load_var(&b, pass_var), capture_depth);
++
 +               nir_def *site_base = nir_iadd_imm(
 +                  &b, nir_load_mesh_scratch_address(&b), site_off);
 +               nir_def *iter_idx = trip > 1 ?
@@ -1589,8 +1826,14 @@
 +                  return VK_SUCCESS;
 +               }
 +               nir_def *tid = nir_load_var(&b, tid_var);
-+               nir_def *is_capture = nir_ine_imm(
-+                  &b, nir_load_var(&b, capture_var), 0);
++               unsigned capture_depth = 0;
++               if (capture_depths != NULL &&
++                   capture_site_idx < capture_depth_count)
++                  capture_depth = capture_depths[capture_site_idx];
++               capture_site_idx++;
++               nir_def *is_capture = nir_ule_imm(
++                  &b, nir_load_var(&b, pass_var), capture_depth);
++
 +               nir_def *site_base = nir_iadd_imm(
 +                  &b, nir_load_mesh_scratch_address(&b), site_off);
 +               nir_def *iter_idx = trip > 1 ?
@@ -1716,8 +1959,14 @@
 +                  return VK_SUCCESS;
 +               }
 +               nir_def *tid = nir_load_var(&b, tid_var);
-+               nir_def *is_capture = nir_ine_imm(
-+                  &b, nir_load_var(&b, capture_var), 0);
++               unsigned capture_depth = 0;
++               if (capture_depths != NULL &&
++                   capture_site_idx < capture_depth_count)
++                  capture_depth = capture_depths[capture_site_idx];
++               capture_site_idx++;
++               nir_def *is_capture = nir_ule_imm(
++                  &b, nir_load_var(&b, pass_var), capture_depth);
++
 +               nir_def *site_base = nir_iadd_imm(
 +                  &b, nir_load_mesh_scratch_address(&b), site_off);
 +               nir_def *iter_idx = trip > 1 ?
@@ -1843,7 +2092,7 @@
              case nir_intrinsic_load_local_invocation_id:
                 nir_def_replace(&intr->def,
                                 emu_local_id_vec(&b, nir_load_var(&b, tid_var),
-@@ -2836,6 +4378,14 @@
+@@ -2836,6 +4615,14 @@
              case nir_intrinsic_load_local_invocation_index:
                 nir_def_replace(&intr->def, nir_load_var(&b, tid_var));
                 break;
@@ -1858,7 +2107,7 @@
              case nir_intrinsic_load_workgroup_id: {
                 nir_def *dims = nir_load_mesh_dispatch_dims(&b);
                 nir_def *lin = nir_load_primitive_id(&b);
-@@ -2892,10 +4442,376 @@
+@@ -2892,10 +4679,376 @@
                       break;
                    }
                 }
@@ -2239,7 +2488,7 @@
                 if (addr == NULL) {
                    ralloc_free(nir);
                    return VK_SUCCESS;
-@@ -2903,13 +4819,37 @@
+@@ -2903,13 +5056,37 @@
                 if (is_store) {
                    unsigned mask = nir_intrinsic_write_mask(intr);
                    nir_def *value = intr->src[1].ssa;
@@ -2282,7 +2531,7 @@
                    nir_instr_remove(&intr->instr);
                 } else {
                    const struct glsl_type *t = orig->type;
-@@ -2921,12 +4861,263 @@
+@@ -2921,12 +5098,263 @@
                 }
                 break;
              }
@@ -2546,7 +2795,7 @@
                 nir_instr_remove(&intr->instr);
                 break;
              default:
-@@ -2936,6 +5127,10 @@
+@@ -2936,6 +5364,10 @@
        }
     }
  
@@ -2557,7 +2806,7 @@
     /* Wrap the body in the per-thread loop: extract the original
      * body, emit loop head, reinsert the body inside the loop. */
     nir_builder b = nir_builder_create(impl);
-@@ -2944,9 +5139,51 @@
+@@ -2944,9 +5376,55 @@
     nir_cursor junction = nir_cf_extract(&body_list, b.cursor,
                                          nir_after_impl(impl));
     b.cursor = junction;
@@ -2587,8 +2836,12 @@
 +    * lane's init-copy from the previous phase's capture slot
 +    * can run (serially) before the producer lane's own
 +    * capture pass has populated that slot. */
-+   const unsigned pass_count = !capture_needed ? 1 :
-+      (shared_capture && shared_partial_stores) ? 3 : 2;
++   unsigned pass_count = 1;
++   if (capture_needed) {
++      pass_count = MAX2(capture_max_level + 1, 2u);
++      if (shared_capture && shared_partial_stores)
++         pass_count = MAX2(pass_count, 3u);
++   }
 +   nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, pass_var),
 +                                pass_count));
 +   nir_store_var(&b, capture_var,
@@ -2609,7 +2862,7 @@
     nir_loop *loop = nir_push_loop(&b);
     nir_break_if(&b, nir_uge_imm(&b, nir_load_var(&b, tid_var),
                                  total_threads));
-@@ -2954,8 +5191,20 @@
+@@ -2954,8 +5432,20 @@
     nir_store_var(&b, tid_var,
                   nir_iadd_imm(&b, nir_load_var(&b, tid_var), 1), 0x1);
     nir_pop_loop(&b, loop);
@@ -2632,7 +2885,28 @@
     {
        nir_def *vc = nir_umin_imm(&b, nir_load_var(&b, vert_count_var),
                                   max_verts_out);
-@@ -3020,7 +5269,8 @@
+@@ -2996,20 +5486,6 @@
+       }
+ 
+       nir_push_if(&b, nir_ine_imm(&b, valid, 0));
+-      for (unsigned i = 0; i < pair_count; i++) {
+-         struct emu_mesh_pair *pair = &pairs[i];
+-         if (!pair->per_primitive || pair->gs_var == NULL)
+-            continue;
+-         nir_def *addr = emu_scratch_addr_for_index(
+-            &b, pair->slot_offset_B, pair->elem_stride_B, pidx, 0);
+-         const struct glsl_type *elem =
+-            glsl_get_array_element(pair->mesh_var->type);
+-         nir_def *val = nir_load_global(
+-            &b, glsl_get_vector_elements(elem),
+-            glsl_base_type_get_bit_size(glsl_get_base_type(elem)), addr);
+-         nir_store_var(&b, pair->gs_var, val,
+-                       BITFIELD_MASK(val->num_components));
+-      }
+       for (unsigned s = 0; s < verts_per_prim; s++) {
+          for (unsigned i = 0; i < pair_count; i++) {
+             struct emu_mesh_pair *pair = &pairs[i];
+@@ -3020,7 +5496,8 @@
                 pair->member_offset_B);
              const struct glsl_type *elem =
                 glsl_get_array_element(pair->mesh_var->type);
@@ -2642,7 +2916,34 @@
                 ? glsl_get_struct_field(elem, 0) : elem;
              nir_def *val = nir_load_global(
                 &b, glsl_get_vector_elements(lt),
-@@ -3045,6 +5295,8 @@
+@@ -3036,6 +5513,26 @@
+             nir_store_var(&b, pair->gs_var, val,
+                           BITFIELD_MASK(val->num_components));
+          }
++         /* Per-primitive outputs are rewritten before every
++          * vertex: a store before the first emit_vertex only
++          * reaches the first vertex's output snapshot on SM50. */
++         for (unsigned i = 0; i < pair_count; i++) {
++            struct emu_mesh_pair *pair = &pairs[i];
++            if (!pair->per_primitive || pair->gs_var == NULL)
++               continue;
++            nir_def *addr = emu_scratch_addr_for_index(
++               &b, pair->slot_offset_B, pair->elem_stride_B, pidx,
++               pair->member_offset_B);
++            const struct glsl_type *elem =
++               glsl_get_array_element(pair->mesh_var->type);
++            const struct glsl_type *lt =
++               pair->emit_type ? pair->emit_type : elem;
++            nir_def *val = nir_load_global(
++               &b, glsl_get_vector_elements(lt),
++               glsl_base_type_get_bit_size(glsl_get_base_type(lt)), addr);
++            nir_store_var(&b, pair->gs_var, val,
++                          BITFIELD_MASK(val->num_components));
++         }
+          nir_emit_vertex(&b);
+       }
+       nir_end_primitive(&b);
+@@ -3045,6 +5542,8 @@
                      0x1);
        nir_pop_loop(&b, loop2);
     }
@@ -2651,7 +2952,7 @@
  
     /* The original mesh output variables are now dead (all accesses
      * redirected to scratch); DCE their remaining deref chains and
-@@ -3052,6 +5304,11 @@
+@@ -3052,6 +5551,11 @@
      * the GS outputs. */
     NIR_PASS(_, nir, nir_opt_dce);
     NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_shader_out, NULL);
@@ -2663,7 +2964,7 @@
  
     nir->info.stage = MESA_SHADER_GEOMETRY;
     nir->info.gs.input_primitive = MESA_PRIM_POINTS;
-@@ -3068,7 +5325,8 @@
+@@ -3068,7 +5572,8 @@
      * draw path can read via the shader's shared_size... but NAK
      * would allocate SLM from it, so stash the size in the mesh
      * section instead and zero shared_size. */
@@ -2673,7 +2974,7 @@
     nir->info.shared_size = 0;
     nir->info.workgroup_size[0] = 1;
     nir->info.workgroup_size[1] = 1;
-@@ -3195,6 +5453,347 @@
+@@ -3195,6 +5700,347 @@
        }
     }
  
@@ -3447,8 +3748,8 @@
  #include "clcd97.h"
  #include "drf.h"
  
-+/* Mesh emulation scratch: header/dims/params 4K, task payload
-+ * slots 48K, mesh staging (outputs + user shared) up to 60K.
++/* Mesh emulation scratch: header/dims/params 32K, task payload
++ * slots 32K, mesh staging (outputs + user shared) up to 60K.
 + * Must match EMU_SCRATCH_* in vk_pipeline.c. */
 +#define NVK_MESH_SCRATCH_SIZE (128 * 1024)
 +
@@ -3503,17 +3804,17 @@
 +          * scratch+16.  Zero the header and preset the draw-count
 +          * struct's instanceCount word (draw params are fetched
 +          * from scratch+0 by the DRAW macro below). */
-+         memset(scratch_map, 0, 16384);
++         memset(scratch_map, 0, 32768);
 +         ((uint32_t *)scratch_map)[1] = 1;
 +
 +         /* Per-launch draws (one GS draw per task workgroup,
 +          * dims/params fetched from that launch's slots at
-+          * +16/+8192) avoid relying on GS-side slot scans when
++          * +16/+16384) avoid relying on GS-side slot scans when
 +          * the launch count fits the param region (dims slots at
-+          * +16/+8192 meet after 511 launches);
++          * +16/+16384 meet after 1023 launches);
 +          * larger grids fall back to the single slot-0 draw. */
 +         const uint64_t launches = (uint64_t)x * y * z;
-+         per_launch_mode = launches <= 511;
++         per_launch_mode = launches <= 1023;
 +      }
     }
  
@@ -3556,7 +3857,7 @@
 +            }
 +            const uint64_t view_scratch_addr =
 +               view_scratch_mem->mem->va->addr;
-+            memset(view_scratch_mem->mem->map, 0, 16384);
++            memset(view_scratch_mem->mem->map, 0, 32768);
 +            ((uint32_t *)view_scratch_mem->mem->map)[1] = 1;
 +            nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
 +                                          mesh_scratch_addr,
@@ -3653,7 +3954,7 @@
 +                  P_INLINE_DATA(p, (uint32_t)k /* draw_index */);
 +                  nv_push_update_count(p, 4);
 +                  nvk_cmd_buffer_push_indirect(cmd,
-+                                               view_scratch_addr + 8192 + k * 16, 16);
++                                               view_scratch_addr + 16384 + k * 16, 16);
 +               }
 +            } else {
 +               /* Dims and draw params come from scratch (written by the
@@ -3772,7 +4073,7 @@
 +               }
 +               const uint64_t task_scratch_addr =
 +                  task_scratch_mem->mem->va->addr;
-+               memset(task_scratch_mem->mem->map, 0, 16384);
++               memset(task_scratch_mem->mem->map, 0, 32768);
 +               ((uint32_t *)task_scratch_mem->mem->map)[1] = 1;
 +               nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
 +                                             mesh_scratch_addr,

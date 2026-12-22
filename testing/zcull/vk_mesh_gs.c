@@ -44,6 +44,12 @@
 #include "vk_task128-spv.h"
 #include "vk_mesh128-spv.h"
 #include "vk_meshpsiz-spv.h"
+#include "vk_meshchain-spv.h"
+#include "vk_task1023-spv.h"
+#include "vk_mesh1022-spv.h"
+#include "vk_meshfloatatom-spv.h"
+#include "vk_meshloopbig-spv.h"
+#include "vk_meshprimstruct-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -61,10 +67,10 @@ static VkShaderModule make_mod(VkDevice d, const unsigned char *data, size_t len
     return m;
 }
 
-static VkPipeline make_test_pipe(VkDevice dev, VkRenderPass rp,
-                                 VkPipelineLayout layout,
-                                 const VkPipelineShaderStageCreateInfo *stages,
-                                 uint32_t stage_count)
+static VkResult make_test_pipe_maybe(VkDevice dev, VkRenderPass rp,
+                                     VkPipelineLayout layout,
+                                     const VkPipelineShaderStageCreateInfo *stages,
+                                     uint32_t stage_count, VkPipeline *pipe_out)
 {
     VkViewport vp = { 0, 0, W, H, 0, 1 };
     VkRect2D sc = { { 0, 0 }, { W, H } };
@@ -96,9 +102,18 @@ static VkPipeline make_test_pipe(VkDevice dev, VkRenderPass rp,
         .pColorBlendState = &bci,
         .layout = layout, .renderPass = rp,
     };
+    return vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci,
+                                     NULL, pipe_out);
+}
+
+static VkPipeline make_test_pipe(VkDevice dev, VkRenderPass rp,
+                                 VkPipelineLayout layout,
+                                 const VkPipelineShaderStageCreateInfo *stages,
+                                 uint32_t stage_count)
+{
     VkPipeline pipe;
-    VkResult r = vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci,
-                                           NULL, &pipe);
+    VkResult r = make_test_pipe_maybe(dev, rp, layout, stages, stage_count,
+                                      &pipe);
     if (r != VK_SUCCESS) {
         fprintf(stderr, "pipeline create failed: %d\n", r);
         exit(1);
@@ -1189,6 +1204,68 @@ int main(void)
         pipe26 = make_test_pipe(dev, rp, playout, stages, 2);
     }
 
+    /* Mesh-only pipeline with chained subgroup capture
+     * (shuffle_down feeding shuffle_down). */
+    VkPipeline pipe27;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshchain_spv, vk_meshchain_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe27 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
+    /* 1023 task launches: task writes payload = WorkGroupID,
+     * mesh raises the triangle only for launch 1022. */
+    VkPipeline pipe28;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_task1023_spv, vk_task1023_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_mesh1022_spv, vk_mesh1022_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe28 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
+    /* Loop-variant capture overflow case: 100+ iteration loop
+     * exceeds the capture cap; emit must be suppressed. */
+    VkPipeline pipe29;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshloopbig_spv, vk_meshloopbig_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe29 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
+    /* Mesh-only pipeline with a per-primitive struct color. */
+    VkPipeline pipe30;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshprimstruct_spv, vk_meshprimstruct_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe30 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1402,8 +1479,35 @@ int main(void)
         { "mesh payload atomic 1x1x1", 28, 1 },
         { "task 128 launches 127only", 29, 128 },
         { "mesh pointsize struct 1x1x1", 30, 1 },
+        { "mesh chained capture 1x1x1", 31, 1 },
+        { "task 1023 launches 1022only", 32, 1023 },
+        { "mesh loopvar overflow 1x1x1", 33, 1 },
+        { "mesh prim struct color 1x1x1", 34, 1 },
     };
     int failures = 0;
+    {
+        /* Float shared atomic + capture must bail the transform:
+         * pipeline creation fails cleanly on pre-Turing. */
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshfloatatom_spv, vk_meshfloatatom_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        VkPipeline bad_pipe;
+        VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
+                                          &bad_pipe);
+        printf("mesh float-atomic capture bail: create=%d\n", r);
+        if (r == VK_SUCCESS) {
+            printf("  -> FAIL (pipeline created)\n");
+            failures++;
+            vkDestroyPipeline(dev, bad_pipe, NULL);
+        } else {
+            printf("  -> OK\n");
+        }
+    }
     for (unsigned tc = 0; tc < ARRAY_SIZE(cases); tc++) {
         *(uint32_t *)count_map = cases[tc].count;
         VkCommandBuffer cmd;
@@ -1429,6 +1533,10 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 34 ? pipe30 :
+                          cases[tc].kind >= 33 ? pipe29 :
+                          cases[tc].kind >= 32 ? pipe28 :
+                          cases[tc].kind >= 31 ? pipe27 :
                           cases[tc].kind >= 30 ? pipe26 :
                           cases[tc].kind >= 29 ? pipe25 :
                           cases[tc].kind >= 28 ? pipe24 :
@@ -1498,7 +1606,10 @@ int main(void)
         printf("%s: centroid RGBA=%d,%d,%d,%d covered=%u\n", cases[tc].name,
                centroid[0], centroid[1], centroid[2], centroid[3], covered);
         int ok;
-        if (cases[tc].kind == 2 && cases[tc].count == 0) {
+        if (cases[tc].kind == 33) {
+            /* Loop-variant capture overflow must suppress emit. */
+            ok = covered == 0 && centroid[3] == 0;
+        } else if (cases[tc].kind == 2 && cases[tc].count == 0) {
             ok = covered == 0;
         } else if (cases[tc].kind == 6) {
             /* Both launches' triangles (one shifted +0.5 in x)
