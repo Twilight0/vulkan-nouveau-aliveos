@@ -50,6 +50,11 @@
 #include "vk_meshfloatatom-spv.h"
 #include "vk_meshloopbig-spv.h"
 #include "vk_meshprimstruct-spv.h"
+#include "vk_meshuserstruct-spv.h"
+#include "vk_task64-spv.h"
+#include "vk_meshpayatom64-spv.h"
+#include "vk_meshchainshared-spv.h"
+#include "vk_meshchain6-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -1266,6 +1271,51 @@ int main(void)
         pipe30 = make_test_pipe(dev, rp, playout, stages, 2);
     }
 
+    /* Mesh-only pipeline with a user per-vertex struct color. */
+    VkPipeline pipe31;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshuserstruct_spv, vk_meshuserstruct_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe31 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
+    /* Task+mesh pipeline with a uint64 payload atomic. */
+    VkPipeline pipe32;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_task64_spv, vk_task64_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshpayatom64_spv, vk_meshpayatom64_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe32 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
+    /* Mesh-only pipeline with chained capture plus a shared var. */
+    VkPipeline pipe33;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshchainshared_spv, vk_meshchainshared_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe33 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1483,6 +1533,9 @@ int main(void)
         { "task 1023 launches 1022only", 32, 1023 },
         { "mesh loopvar overflow 1x1x1", 33, 1 },
         { "mesh prim struct color 1x1x1", 34, 1 },
+        { "mesh user struct color 1x1x1", 35, 1 },
+        { "mesh payload atomic64 1x1x1", 36, 1 },
+        { "mesh chained+shared 1x1x1", 37, 1 },
     };
     int failures = 0;
     {
@@ -1500,6 +1553,29 @@ int main(void)
         VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
                                           &bad_pipe);
         printf("mesh float-atomic capture bail: create=%d\n", r);
+        if (r == VK_SUCCESS) {
+            printf("  -> FAIL (pipeline created)\n");
+            failures++;
+            vkDestroyPipeline(dev, bad_pipe, NULL);
+        } else {
+            printf("  -> OK\n");
+        }
+    }
+    {
+        /* Chains deeper than depth 2 bail cleanly (SM50 pass-loop
+         * miscompute at depth >= 3, verified empirically). */
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshchain6_spv, vk_meshchain6_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        VkPipeline bad_pipe;
+        VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
+                                          &bad_pipe);
+        printf("mesh chained6 depth bail: create=%d\n", r);
         if (r == VK_SUCCESS) {
             printf("  -> FAIL (pipeline created)\n");
             failures++;
@@ -1533,6 +1609,9 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 37 ? pipe33 :
+                          cases[tc].kind >= 36 ? pipe32 :
+                          cases[tc].kind >= 35 ? pipe31 :
                           cases[tc].kind >= 34 ? pipe30 :
                           cases[tc].kind >= 33 ? pipe29 :
                           cases[tc].kind >= 32 ? pipe28 :

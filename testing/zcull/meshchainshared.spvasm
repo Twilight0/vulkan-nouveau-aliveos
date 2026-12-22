@@ -1,0 +1,114 @@
+; Mesh shader combining chained subgroup capture with a user\n; shared variable (lane 0 stores 7, all lanes verify it).\n; Mesh shader with chained subgroup capture: s1 = shuffle_down(tid,1),
+; s2 = shuffle_down(s1,1); the triangle is raised only when
+; lane 0 sees s2 == 2.0 (value from lane 2 through two hops).
+; Minimal mesh shader: 4 threads, triangle (0,1,2), per-vertex
+; position + color(location 0), SetMeshOutputsEXT(3,1).
+; Hand-written because the system glslang segfaults on mesh shaders.
+               OpCapability Shader
+               OpCapability MeshShadingEXT
+               OpCapability GroupNonUniform
+               OpCapability GroupNonUniformShuffleRelative
+               OpExtension "SPV_EXT_mesh_shader"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint MeshEXT %main "main" %gid %wgid %outPos %outColor %outIdx %sharedV
+               OpExecutionMode %main LocalSize 4 1 1
+               OpExecutionMode %main OutputVertices 4
+               OpExecutionMode %main OutputPrimitivesEXT 2
+               OpExecutionMode %main OutputTrianglesEXT
+               OpSource GLSL 450
+               OpName %main "main"
+               OpName %gid "gl_LocalInvocationID"
+               OpName %wgid "gl_WorkGroupID"
+               OpName %outPos "gl_MeshPerVertexEXT"
+               OpName %outColor "outColor"
+               OpName %PV "gl_PerVertex"
+               OpMemberName %PV 0 "gl_Position"
+               OpName %outIdx "gl_PrimitiveTriangleIndicesEXT"
+               OpName %sharedV "sharedV"
+               OpDecorate %gid BuiltIn LocalInvocationId
+               OpDecorate %wgid BuiltIn WorkgroupId
+               OpMemberDecorate %PV 0 BuiltIn Position
+               OpDecorate %outColor Location 0
+               OpDecorate %outIdx BuiltIn PrimitiveTriangleIndicesEXT
+       %void = OpTypeVoid
+       %bool = OpTypeBool
+       %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+     %float = OpTypeFloat 32
+       %v2uint = OpTypeVector %uint 2
+       %v3uint = OpTypeVector %uint 3
+       %v3int = OpTypeVector %int 3
+      %v4float = OpTypeVector %float 4
+%ptrInputv3uint = OpTypePointer Input %v3uint
+%ptrInputv3int = OpTypePointer Input %v3int
+       %PV = OpTypeStruct %v4float
+      %c4 = OpConstant %uint 4
+      %c1 = OpConstant %uint 1
+      %c3 = OpConstant %uint 3
+     %arrPV = OpTypeArray %PV %c4
+    %arrCol = OpTypeArray %v4float %c4
+     %arrIdx = OpTypeArray %v3uint %c1
+%ptrOutputPV = OpTypePointer Output %PV
+%ptrOutputVec4 = OpTypePointer Output %v4float
+%ptrOutputArrPV = OpTypePointer Output %arrPV
+%ptrOutputCol = OpTypePointer Output %v4float
+%ptrOutputArrCol = OpTypePointer Output %arrCol
+%ptrOutputIdx = OpTypePointer Output %v3uint
+%ptrOutputArrIdx = OpTypePointer Output %arrIdx
+%ptrWorkgroupUint = OpTypePointer Workgroup %uint
+     %float_0 = OpConstant %float 0
+     %float_1 = OpConstant %float 1
+     %float_05 = OpConstant %float 0.5
+     %float_2 = OpConstant %float 2
+       %c0 = OpConstant %uint 0
+       %c2 = OpConstant %uint 2
+       %c7 = OpConstant %uint 7
+       %ci0 = OpConstant %int 0
+       %ci1 = OpConstant %int 1
+       %ci2 = OpConstant %int 2
+       %ci3 = OpConstant %int 3
+      %true = OpConstantTrue %bool
+       %gid = OpVariable %ptrInputv3uint Input
+      %wgid = OpVariable %ptrInputv3uint Input
+    %outPos = OpVariable %ptrOutputArrPV Output
+  %outColor = OpVariable %ptrOutputArrCol Output
+    %outIdx = OpVariable %ptrOutputArrIdx Output
+  %sharedV = OpVariable %ptrWorkgroupUint Workgroup
+         %fn = OpTypeFunction %void
+       %main = OpFunction %void None %fn
+ %mainentry = OpLabel
+         %glid = OpLoad %v3uint %gid
+          %tid = OpCompositeExtract %uint %glid 0
+        %tidf = OpConvertUToF %float %tid
+         %sxf = OpFMul %float %tidf %float_05
+         %xoff = OpFSub %float %sxf %float_05
+        %is0pre = OpIEqual %bool %tid %c0
+               OpSelectionMerge %aftersh None
+               OpBranchConditional %is0pre %dostore %aftersh
+       %dostore = OpLabel
+               OpStore %sharedV %c7
+               OpBranch %aftersh
+    %aftersh = OpLabel
+        %s1f = OpConvertUToF %float %tid
+        %s1 = OpGroupNonUniformShuffleDown %float %c3 %s1f %c1
+        %s2 = OpGroupNonUniformShuffleDown %float %c3 %s1 %c1
+        %s2eq = OpFOrdEqual %bool %s2 %float_2
+          %is0 = OpIEqual %bool %tid %c0
+         %shv = OpLoad %uint %sharedV
+        %shok = OpIEqual %bool %shv %c7
+        %both0 = OpLogicalAnd %bool %s2eq %shok
+        %both = OpLogicalAnd %bool %both0 %is0
+          %yval = OpSelect %float %both %float_05 %float_0
+      %pos = OpCompositeConstruct %v4float %xoff %yval %float_0 %float_1
+       %pv0 = OpAccessChain %ptrOutputVec4 %outPos %tid %ci0
+            OpStore %pv0 %pos
+        %col = OpCompositeConstruct %v4float %tidf %float_0 %float_0 %float_1
+   %cptr = OpAccessChain %ptrOutputCol %outColor %tid
+            OpStore %cptr %col
+            OpControlBarrier %c3 %c3 %ci0
+     %idxv = OpCompositeConstruct %v3uint %c0 %c1 %c2
+   %iptr = OpAccessChain %ptrOutputIdx %outIdx %c0
+            OpStore %iptr %idxv
+             OpSetMeshOutputsEXT %c3 %c1
+               OpReturn
+               OpFunctionEnd
