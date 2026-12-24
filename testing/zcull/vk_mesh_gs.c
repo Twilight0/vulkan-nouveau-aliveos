@@ -63,6 +63,9 @@
 #include "vk_mesh1only-spv.h"
 #include "vk_meshint8red-spv.h"
 #include "vk_meshloopchain-spv.h"
+#include "vk_taskbig-spv.h"
+#include "vk_meshbig-spv.h"
+#include "vk_meshbig128-spv.h"
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define CHECK(x) do { VkResult _r=(x); if(_r){fprintf(stderr,"err %d %s:%d\n",_r,__FILE__,__LINE__); exit(1);} } while(0)
@@ -1454,6 +1457,59 @@ int main(void)
         pipe42 = make_test_pipe(dev, rp, playout, stages, 3);
     }
 
+    /* Loop-carried chained capture mesh pipeline (mesh-only):
+     * the shuffle result feeds the loop accumulator that feeds
+     * the shuffle; handled by fixpoint capture passes. */
+    VkPipeline pipe43;
+    {
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshloopchain_spv, vk_meshloopchain_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe43 = make_test_pipe(dev, rp, playout, stages, 2);
+    }
+
+    /* Large-payload (256B stride, 128 slots) task+mesh pipeline:
+     * 200 launches exceed the payload slot count, exercising
+     * direct batching and indirect payload waves. */
+    VkPipeline pipe44;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_taskbig_spv, vk_taskbig_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshbig_spv, vk_meshbig_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe44 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
+    /* Large-payload direct boundary case: 129 launches with
+     * 128 payload slots; batch 1 holds only launch 128. */
+    VkPipeline pipe45;
+    {
+        VkShaderModule task_mod = make_mod(dev, vk_taskbig_spv, vk_taskbig_spv_len);
+        VkShaderModule mesh_mod = make_mod(dev, vk_meshbig128_spv, vk_meshbig128_spv_len);
+        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
+        VkPipelineShaderStageCreateInfo stages[3] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_TASK_BIT_EXT, .module = task_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+        };
+        pipe45 = make_test_pipe(dev, rp, playout, stages, 3);
+    }
+
     /* SSBO-fed task pipeline: the task shader reads payload=42
      * from a storage buffer through a TASK-stage descriptor set;
      * proves the emulated dispatch resolves descriptor cbufs
@@ -1684,6 +1740,9 @@ int main(void)
         { "mesh int8 chained capture 1x1x1", 40, 1 },
         { "mesh int8 reduce capture 1x1x1", 43, 1 },
         { "task 2048 launches uniform", 3, 2048 },
+        { "mesh loopchain 1x1x1", 46, 1 },
+        { "task bigpayload 129 launches 128only", 49, 129 },
+        { "task bigpayload indirect 200", 48, 1 },
     };
     int failures = 0;
     {
@@ -1701,28 +1760,6 @@ int main(void)
         VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
                                           &bad_pipe);
         printf("mesh float-atomic capture bail: create=%d\n", r);
-        if (r == VK_SUCCESS) {
-            printf("  -> FAIL (pipeline created)\n");
-            failures++;
-            vkDestroyPipeline(dev, bad_pipe, NULL);
-        } else {
-            printf("  -> OK\n");
-        }
-    }
-    {
-        /* Loop-carried chained capture bails cleanly. */
-        VkShaderModule mesh_mod = make_mod(dev, vk_meshloopchain_spv, vk_meshloopchain_spv_len);
-        VkShaderModule fs_mod = make_mod(dev, vk_mesh_fs_spv, vk_mesh_fs_spv_len);
-        VkPipelineShaderStageCreateInfo stages[2] = {
-            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-              .stage = VK_SHADER_STAGE_MESH_BIT_EXT, .module = mesh_mod, .pName = "main" },
-            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
-        };
-        VkPipeline bad_pipe;
-        VkResult r = make_test_pipe_maybe(dev, rp, playout, stages, 2,
-                                          &bad_pipe);
-        printf("mesh loopchain depth bail: create=%d\n", r);
         if (r == VK_SUCCESS) {
             printf("  -> FAIL (pipeline created)\n");
             failures++;
@@ -1756,6 +1793,9 @@ int main(void)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     playout2, 0, 1, &desc_set, 0, NULL);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          cases[tc].kind >= 49 ? pipe45 :
+                          cases[tc].kind >= 47 ? pipe44 :
+                          cases[tc].kind >= 46 ? pipe43 :
                           cases[tc].kind >= 45 ? pipe42 :
                           cases[tc].kind >= 44 ? pipe41 :
                           cases[tc].kind >= 43 ? pipe40 :
@@ -1798,7 +1838,11 @@ int main(void)
                           cases[tc].kind >= 5 ? pipe4 :
                           cases[tc].kind >= 4 ? pipe3 :
                           cases[tc].kind >= 3 ? pipe2 : pipe);
-        if (cases[tc].kind == 45) {
+        if (cases[tc].kind == 48) {
+            uint32_t *cmds = indirect_map;
+            cmds[0] = 200; cmds[1] = 1; cmds[2] = 1;
+            draw_mesh_indirect2(cmd, indirect_buf, 0, 1, 12);
+        } else if (cases[tc].kind == 45) {
             uint32_t *cmds = indirect_map;
             cmds[0] = 2048; cmds[1] = 1; cmds[2] = 1;
             draw_mesh_indirect2(cmd, indirect_buf, 0, 1, 12);

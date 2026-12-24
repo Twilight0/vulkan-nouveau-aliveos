@@ -1,0 +1,632 @@
+# NVK: mesh emulation edge cases (loop-carried capture, payload
+# waves/batching, per-batch totals).
+#
+# Loop-carried chained capture: a capture result feeding its
+# own source through a loop phi made the depth fixpoint grow
+# without bound and the transform bailed.  Levels now clamp
+# at 64 so the fixpoint converges, loop-variant capture sites
+# run fixpoint passes (always store, always compute from the
+# capture array; 66 passes cover the 64-iteration trip cap),
+# and the depth bail only applies to acyclic chains still.
+#
+# Payload slots: per-launch draws and scan batches are now
+# capped at the payload slot count (32K region / stride)
+# instead of fixed launch counts, so launches never collide
+# in payload slots.  Direct batches keep a per-batch draw
+# total slot (batch index encoded in the draw_slot sentinel;
+# slot 0 at scratch+0, later batches in the unused param
+# region) because one scratch allocation is reused across
+# batches.  Indirect draws re-dispatch per payload wave
+# (scratch mode word 2 with the wave base in its upper bits;
+# the task shader returns early outside its wave) since the
+# launch count is GPU-side only there.  Payload slot indices
+# wrap modulo the slot count instead of clamping, matching
+# the wave/batch decomposition.  Draw params in scan mode
+# are now gated on the mode word instead of the draw_slot
+# sentinel, which the indirect dispatch's group-count DMA
+# patch overwrites in the root table.
+#
+# The payload stride is transported via the task NIR info
+# (task_payload_size, repurposed on the emulated
+# compute-stage NIR) into the compiled NVK shader for the
+# recording-side caps.  Scratch is fully zeroed per
+# batch/wave so stale dims/payload/total state cannot leak
+# across batches.
+#
+# Known remaining limitation: concurrent GS point
+# invocations in scan mode race on the shared staging
+# slots; in practice only the last-finishing invocation's
+# primitives are reliable (all existing scan tests raised
+# on the last launch).  Serializing invocations (primid
+# loop or a scratch spin lock) wedged the GPU in testing
+# and is left as future work.
+#
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -2746,7 +2746,7 @@
+ {
+    nir_def *scratch = nir_load_mesh_scratch_address(b);
+    if (max_slots > 0)
+-      slot = nir_umin_imm(b, slot, max_slots - 1);
++      slot = nir_umod_imm(b, slot, max_slots);
+    nir_def *addr = nir_iadd_imm(b, scratch,
+                                 EMU_SCRATCH_PAYLOAD_OFF + var_off);
+    return nir_iadd(b, addr, nir_imul_imm(b, nir_u2u64(b, slot), stride));
+@@ -3020,6 +3020,12 @@
+ {
+    if (def == NULL || level < 0)
+       return false;
++   /* Clamp loop-carried levels: a capture result feeding its
++    * own source through a loop phi makes the fixpoint grow
++    * without bound.  Clamping at 64 lets it converge; sites
++    * at the clamp are handled by fixpoint passes in the
++    * rewrite (see have_loop_variant_capture there). */
++   level = MIN2(level, 64);
+    for (unsigned i = 0; i < *count; i++) {
+       if (map[i].def == def) {
+          if (level > map[i].level) {
+@@ -3042,6 +3048,7 @@
+ {
+    if (var == NULL || level < 0)
+       return false;
++   level = MIN2(level, 64);
+    for (unsigned i = 0; i < *count; i++) {
+       if (map[i].var == var) {
+          if (level > map[i].level) {
+@@ -3058,6 +3065,14 @@
+    (*count)++;
+    return true;
+ }
++/* Defined below emu_capture_depths. */
++static void emu_collect_loop_sets(nir_function_impl *impl,
++                                  nir_block ***blocks_out,
++                                  unsigned *block_count_out,
++                                  nir_def ***defs_out,
++                                  unsigned *def_count_out);
++static bool emu_ptr_in_list(void *ptr, void **list, unsigned count);
++
+ struct emu_level_ctx {
+    struct emu_def_level *map;
+    unsigned count;
+@@ -3075,7 +3090,8 @@
+ static void
+ emu_capture_depths(nir_function_impl *impl, void *mem_ctx,
+                    unsigned **depths_out, unsigned *count_out,
+-                   unsigned *max_level_out)
++                   unsigned *max_level_out,
++                   bool *has_loop_variant_out)
+ {
+    unsigned ninstr = 0;
+    nir_foreach_block(block, impl)
+@@ -3156,6 +3172,16 @@
+    }
+    unsigned *depths =
+       ralloc_array(mem_ctx, unsigned, MAX2(depth_count, 1u));
++   /* Loop-variant sites (source defined in a loop the site is
++    * in) may be loop-carried through a capture result: their
++    * levels clamp at 64 above.  Report them so callers can
++    * allow the clamped depth instead of bailing. */
++   nir_block **loop_blocks = NULL;
++   nir_def **loop_defs = NULL;
++   unsigned loop_block_count = 0, loop_def_count = 0;
++   emu_collect_loop_sets(impl, &loop_blocks, &loop_block_count,
++                         &loop_defs, &loop_def_count);
++   bool has_loop_variant = false;
+    unsigned idx = 0;
+    nir_foreach_block_reverse_safe(block, impl) {
+       nir_foreach_instr_reverse_safe(instr, block) {
+@@ -3169,10 +3195,19 @@
+          int rl = emu_def_level_of(map, count, &intr->def);
+          if (rl > (int)max_level)
+             max_level = rl;
++         if (emu_ptr_in_list(block, (void **)loop_blocks,
++                             loop_block_count) &&
++             emu_ptr_in_list(intr->src[0].ssa, (void **)loop_defs,
++                             loop_def_count))
++            has_loop_variant = true;
+       }
+    }
+    ralloc_free(map);
+    ralloc_free(vmap);
++   ralloc_free(loop_blocks);
++   ralloc_free(loop_defs);
++   if (has_loop_variant_out != NULL)
++      *has_loop_variant_out = has_loop_variant;
+    *depths_out = depths;
+    *count_out = depth_count;
+    *max_level_out = max_level;
+@@ -3707,12 +3742,14 @@
+              * passes (see emu_capture_depths).  Excessively
+              * deep chains bail. */
+             unsigned *depths = NULL, depth_count = 0, max_level = 0;
++            bool has_loop_variant = false;
+             emu_capture_depths(mesh_impl, NULL, &depths, &depth_count,
+-                               &max_level);
++                               &max_level, &has_loop_variant);
+             ralloc_free(depths);
+-            /* Sanity bound: loop-carried chains grow the level
+-             * fixpoint without bound and bail here. */
+-            if (max_level > 8)
++            /* Sanity bound for acyclic chains.  Loop-carried
++             * chains clamp at 64 in the fixpoint and are
++             * handled by fixpoint passes in the rewrite. */
++            if (max_level > 8 && !has_loop_variant)
+                bad = true;
+          }
+          ralloc_free(taint.defs);
+@@ -4033,7 +4070,7 @@
+    unsigned capture_site_idx = 0;
+    if (capture_needed) {
+       emu_capture_depths(impl, nir, &capture_depths,
+-                         &capture_depth_count, &capture_max_level);
++                         &capture_depth_count, &capture_max_level, NULL);
+    }
+    nir_variable *vert_count_var =
+       nir_local_variable_create(impl, glsl_uint_type(), "emu_vert_count");
+@@ -4217,6 +4254,7 @@
+     * Sites in loops with loop-variant sources use
+     * iteration-indexed capture arrays (trip-capped, overflow
+     * flagged); invariant sites keep the trip=1 layout. */
++   bool have_loop_variant_capture = false;
+    nir_block **loop_blocks = NULL;
+    unsigned loop_block_count = 0;
+    nir_def **loop_defs = NULL;
+@@ -4333,6 +4371,19 @@
+                capture_site_idx++;
+                nir_def *is_capture = nir_ule_imm(
+                   &b, nir_load_var(&b, pass_var), capture_depth);
++               /* Loop-variant sites run fixpoint passes: always
++                * store to the capture array, and always compute
++                * from it (never the capture-pass identity), so
++                * each pass advances loop-carried values by one
++                * more iteration.  66 passes cover the 64-iteration
++                * trip cap (see pass_count below). */
++               const bool loop_variant = trip > 1;
++               if (loop_variant)
++                  have_loop_variant_capture = true;
++               nir_def *is_store_capture = loop_variant ?
++                  nir_imm_bool(&b, true) : is_capture;
++               nir_def *is_identity = loop_variant ?
++                  nir_imm_bool(&b, false) : is_capture;
+ 
+                nir_def *site_base = nir_iadd_imm(
+                   &b, nir_load_mesh_scratch_address(&b), site_off);
+@@ -4344,7 +4395,7 @@
+                if (iter_idx)
+                   store_off = nir_iadd(&b, store_off,
+                      nir_imul_imm(&b, nir_u2u64(&b, iter_idx), elem_B));
+-               nir_push_if(&b, is_capture);
++               nir_push_if(&b, is_store_capture);
+                nir_store_global(&b, capture_val,
+                                 nir_iadd(&b, site_base, store_off),
+                                 .align_mul = 4);
+@@ -4415,7 +4466,7 @@
+                if (capture_bool)
+                   val = nir_ine_imm(&b, val, 0);
+                nir_def_replace(&intr->def,
+-                               nir_bcsel(&b, is_capture, value, val));
++                               nir_bcsel(&b, is_identity, value, val));
+                break;
+             }
+             case nir_intrinsic_ballot:
+@@ -4469,6 +4520,19 @@
+                capture_site_idx++;
+                nir_def *is_capture = nir_ule_imm(
+                   &b, nir_load_var(&b, pass_var), capture_depth);
++               /* Loop-variant sites run fixpoint passes: always
++                * store to the capture array, and always compute
++                * from it (never the capture-pass identity), so
++                * each pass advances loop-carried values by one
++                * more iteration.  66 passes cover the 64-iteration
++                * trip cap (see pass_count below). */
++               const bool loop_variant = trip > 1;
++               if (loop_variant)
++                  have_loop_variant_capture = true;
++               nir_def *is_store_capture = loop_variant ?
++                  nir_imm_bool(&b, true) : is_capture;
++               nir_def *is_identity = loop_variant ?
++                  nir_imm_bool(&b, false) : is_capture;
+ 
+                nir_def *site_base = nir_iadd_imm(
+                   &b, nir_load_mesh_scratch_address(&b), site_off);
+@@ -4480,7 +4544,7 @@
+                if (iter_idx)
+                   store_off = nir_iadd(&b, store_off,
+                      nir_imul_imm(&b, nir_u2u64(&b, iter_idx), 4));
+-               nir_push_if(&b, is_capture);
++               nir_push_if(&b, is_store_capture);
+                nir_store_global(&b, nir_b2i32(&b, intr->src[0].ssa),
+                   nir_iadd(&b, site_base, store_off),
+                   .align_mul = 4);
+@@ -4552,7 +4616,7 @@
+                   identity = nir_ieq_imm(&b, nir_imm_int(&b, 0), 1);
+                }
+                nir_def_replace(&intr->def,
+-                               nir_bcsel(&b, is_capture, identity, result));
++                               nir_bcsel(&b, is_identity, identity, result));
+                break;
+             }
+             case nir_intrinsic_reduce:
+@@ -4602,6 +4666,19 @@
+                capture_site_idx++;
+                nir_def *is_capture = nir_ule_imm(
+                   &b, nir_load_var(&b, pass_var), capture_depth);
++               /* Loop-variant sites run fixpoint passes: always
++                * store to the capture array, and always compute
++                * from it (never the capture-pass identity), so
++                * each pass advances loop-carried values by one
++                * more iteration.  66 passes cover the 64-iteration
++                * trip cap (see pass_count below). */
++               const bool loop_variant = trip > 1;
++               if (loop_variant)
++                  have_loop_variant_capture = true;
++               nir_def *is_store_capture = loop_variant ?
++                  nir_imm_bool(&b, true) : is_capture;
++               nir_def *is_identity = loop_variant ?
++                  nir_imm_bool(&b, false) : is_capture;
+ 
+                nir_def *site_base = nir_iadd_imm(
+                   &b, nir_load_mesh_scratch_address(&b), site_off);
+@@ -4613,7 +4690,7 @@
+                if (iter_idx)
+                   store_off = nir_iadd(&b, store_off,
+                      nir_imul_imm(&b, nir_u2u64(&b, iter_idx), elem_B));
+-               nir_push_if(&b, is_capture);
++               nir_push_if(&b, is_store_capture);
+                nir_store_global(&b, value,
+                                 nir_iadd(&b, site_base, store_off),
+                                 .align_mul = 4);
+@@ -4689,7 +4766,7 @@
+                   acc = nir_bcsel(&b, nir_ult(&b, idx, bound), folded, acc);
+                }
+                nir_def_replace(&intr->def,
+-                               nir_bcsel(&b, is_capture, value, acc));
++                               nir_bcsel(&b, is_identity, value, acc));
+                break;
+             }
+             case nir_intrinsic_read_first_invocation: {
+@@ -5535,6 +5612,10 @@
+    unsigned pass_count = 1;
+    if (capture_needed) {
+       pass_count = MAX2(capture_max_level + 1, 2u);
++      /* Loop-variant fixpoint sites need one pass per loop
++       * iteration (trip capped at 64 in the rewrite). */
++      if (have_loop_variant_capture)
++         pass_count = MAX2(pass_count, 66u);
+       if (shared_capture && shared_partial_stores)
+          pass_count = MAX2(pass_count, 3u);
+    }
+@@ -5910,8 +5991,41 @@
+ 
+             const unsigned payload_max_slots =
+                EMU_SCRATCH_PAYLOAD_CAP_B / payload_stride;
++            nir_def *emu_mode = NULL;
+             if (!unsupported) {
+                nir_builder b = nir_builder_create(timpl);
++               /* Indirect wave gating: in indirect wave mode
++                * (scratch mode word low byte == 2, wave base in
++                * the upper bits; the recording encodes them
++                * there because the indirect dispatch's group
++                * count DMA patch overwrites draw.draw_index in
++                * the root table) only this wave's launches
++                * write payload/dims slots; other workgroups
++                * return immediately.  The recording
++                * re-dispatches per wave and draws each wave
++                * separately, so payload slots never collide
++                * across waves. */
++               {
++                  b.cursor = nir_before_instr(
++                     nir_block_first_instr(nir_start_block(timpl)));
++                  emu_mode = nir_load_global(
++                     &b, 1, 32,
++                     nir_iadd_imm(&b, nir_load_mesh_scratch_address(&b),
++                                  EMU_SCRATCH_STAGING_OFF +
++                                     EMU_SCRATCH_STAGING_BUDGET_B - 16),
++                     .align_mul = 4);
++                  nir_def *wave_base = nir_ushr_imm(&b, emu_mode, 8);
++                  nir_def *wg = emu_wg_linear(&b);
++                  nir_def *outside = nir_ior(
++                     &b, nir_ult(&b, wg, wave_base),
++                     nir_uge(&b, wg, nir_iadd_imm(&b, wave_base,
++                                                  payload_max_slots)));
++                  nir_push_if(&b, nir_iand(
++                     &b, nir_ieq_imm(&b, nir_iand_imm(&b, emu_mode, 0xff), 2),
++                     outside));
++                  nir_jump(&b, nir_jump_return);
++                  nir_pop_if(&b, NULL);
++               }
+                nir_foreach_block_reverse_safe(block, timpl) {
+                   nir_foreach_instr_reverse_safe(instr, block) {
+                      b.cursor = nir_before_instr(instr);
+@@ -5943,8 +6057,8 @@
+                         slot = nir_iadd(
+                            &b, slot,
+                            nir_imul_imm(&b, nir_u2u64(&b,
+-                              nir_umin_imm(&b, emu_wg_linear(&b),
+-                                           payload_max_slots - 1)),
++                              nir_umod_imm(&b, emu_wg_linear(&b),
++                                           payload_max_slots)),
+                                         payload_stride));
+                         nir_def *addr =
+                            emu_scratch_addr_from_base(&b, slot, orig,
+@@ -5992,8 +6106,8 @@
+                         slot = nir_iadd(
+                            &b, slot,
+                            nir_imul_imm(&b, nir_u2u64(&b,
+-                              nir_umin_imm(&b, emu_wg_linear(&b),
+-                                           payload_max_slots - 1)),
++                              nir_umod_imm(&b, emu_wg_linear(&b),
++                                           payload_max_slots)),
+                                         payload_stride));
+                         nir_def *addr =
+                            emu_scratch_addr_from_base(&b, slot, orig,
+@@ -6054,9 +6168,37 @@
+                          * dims {x,y,z,count} plus its draw param struct
+                          * {count,1,0,wg_linear} (per-launch draws
+                          * fetch both). */
+-                        nir_global_atomic(
+-                           &b, 32, nir_load_mesh_scratch_address(&b), total,
+-                           .atomic_op = nir_atomic_op_iadd);
++                        {
++                           /* Per-batch total slot: scan batches
++                            * reusing one scratch allocation (direct
++                            * path) accumulate into separate slots
++                            * (batch index in draw_slot[27:16];
++                            * slot 0 at scratch+0, later batches
++                            * in the otherwise-unused param
++                            * region) so earlier batches' totals
++                            * do not inflate later draw counts. */
++                           nir_def *draw_slot =
++                              nir_load_mesh_draw_slot(&b);
++                           nir_def *batch_idx = nir_iand_imm(
++                              &b, nir_ushr_imm(&b, draw_slot, 16), 0xfff);
++                           nir_def *slot_off = nir_bcsel(
++                              &b, nir_ieq_imm(&b, batch_idx, 0),
++                              nir_imm_int(&b, 0),
++                              nir_iadd_imm(
++                                 &b,
++                                 nir_imul_imm(&b,
++                                              nir_iadd_imm(&b, batch_idx,
++                                                           -1),
++                                              4),
++                                 EMU_SCRATCH_PARAM_OFF));
++                           nir_global_atomic(
++                              &b, 32,
++                              nir_iadd(&b,
++                                       nir_load_mesh_scratch_address(&b),
++                                       nir_u2u64(&b, slot_off)),
++                              total,
++                              .atomic_op = nir_atomic_op_iadd);
++                        }
+                         /* Dims slots span the whole header (2047
+                          * entries); param structs live in the
+                          * second half and overlap dims entries
+@@ -6088,8 +6230,7 @@
+                         nir_pop_if(&b, NULL);
+                         nir_push_if(&b, nir_iand(
+                            &b, nir_ult_imm(&b, wg, 1023),
+-                           nir_ult_imm(&b, nir_load_mesh_draw_slot(&b),
+-                                       0x80000000u)));
++                           nir_ieq_imm(&b, emu_mode, 0)));
+                         nir_def *param_addr = nir_iadd_imm(&b,
+                                                            nir_load_mesh_scratch_address(&b),
+                                                            EMU_SCRATCH_PARAM_OFF);
+@@ -6121,6 +6262,12 @@
+             if (!unsupported) {
+                tnir->info.stage = MESA_SHADER_COMPUTE;
+                tnir->info.shared_size = 0;
++               /* Transport the payload stride to NVK (which
++                * copies it into the compiled shader for the
++                * recording-side launch caps); the stage is
++                * COMPUTE here so task_payload_size has no
++                * other consumer. */
++               tnir->info.task_payload_size = payload_stride;
+ 
+                blake3_hash cs_key;
+                {
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -5977,6 +5977,11 @@
+    uint64_t scratch_addr = 0;
+    void *scratch_map = NULL;
+    bool per_launch_mode = false;
++   /* Payload slot count for the emulated task shader (32K
++    * payload region / stride); caps per-launch draws and
++    * scan batches so launches never collide in payload
++    * slots.  Defaults to the stride-16 count. */
++   uint32_t emu_slots = 32768u / 16;
+    if (nvk_cmd_buffer_3d_cls(cmd) < TURING_A) {
+       /* Allocate the mesh emulation scratch buffer and publish its
+        * address in the root table before flushing state (the flush
+@@ -6001,7 +6006,7 @@
+           * scratch+16.  Zero the header and preset the draw-count
+           * struct's instanceCount word (draw params are fetched
+           * from scratch+0 by the DRAW macro below). */
+-         memset(scratch_map, 0, 32768);
++         memset(scratch_map, 0, NVK_MESH_SCRATCH_SIZE);
+          ((uint32_t *)scratch_map)[1] = 1;
+ 
+          /* Per-launch draws (one GS draw per task workgroup,
+@@ -6011,7 +6016,11 @@
+           * +16/+16384 meet after 1023 launches);
+           * larger grids fall back to the single slot-0 draw. */
+          const uint64_t launches = (uint64_t)x * y * z;
+-         per_launch_mode = launches <= 1023;
++         if (cmd->state.gfx.mesh_task_shader->emu_payload_stride)
++            emu_slots = MAX2(32768u /
++                                cmd->state.gfx.mesh_task_shader->emu_payload_stride,
++                             1u);
++         per_launch_mode = launches <= 1023 && launches <= emu_slots;
+          ((uint32_t *)scratch_map)[NVK_MESH_SCAN_MODE_OFF / 4] =
+             per_launch_mode ? 0 : 1;
+       }
+@@ -6066,7 +6075,7 @@
+                vk_command_buffer_set_error(&cmd->vk, result);
+                return;
+             }
+-            const uint64_t view_scratch_addr =
++            uint64_t view_scratch_addr =
+                view_scratch_mem->mem->va->addr;
+             nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
+                                           mesh_scratch_addr,
+@@ -6075,8 +6084,8 @@
+                                           draw.view_index, view);
+ 
+             /* Oversized grids are re-dispatched in sub-box
+-             * batches of at most 2047 launches (the dims-slot
+-             * capacity): each batch dispatches only its sub-box
++             * batches of at most min(2047, payload slots)
++             * launches: each batch dispatches only its sub-box
+              * with cs.base_group at the box origin (NAK adds the
+              * base to gl_WorkGroupID, so application-visible ids
+              * stay correct; the task transform indexes payload/
+@@ -6085,13 +6094,18 @@
+             const uint32_t batch_count = 1;
+             (void)batch_count;
+             uint32_t batch_bx = 0, batch_by = 0, batch_bz = 0;
+-            uint32_t batch_sz = MIN2(z, 2047u);
+-            uint32_t batch_sy = MIN2(y, 2047u / batch_sz);
+-            uint32_t batch_sx = MIN2(x, 2047u / (batch_sy * batch_sz));
++            const uint32_t batch_cap = MIN2(2047u, emu_slots);
++            uint32_t batch_sz = MIN2(z, batch_cap);
++            uint32_t batch_sy = MIN2(y, batch_cap / batch_sz);
++            uint32_t batch_sx = MIN2(x, batch_cap / (batch_sy * batch_sz));
+             for (uint32_t batch = 0; ; batch++) {
+             const uint32_t batch_base = batch_bx;
+-            memset(view_scratch_mem->mem->map, 0, 32768);
++            memset(view_scratch_mem->mem->map, 0, NVK_MESH_SCRATCH_SIZE);
+             ((uint32_t *)view_scratch_mem->mem->map)[1] = 1;
++            /* Per-batch total slot instance word (see the draw
++             * fetch below; batch 0 uses scratch+0). */
++            if (batch > 0)
++               ((uint32_t *)view_scratch_mem->mem->map)[4096 + (batch & 0xfff)] = 1;
+             ((uint32_t *)view_scratch_mem->mem->map)[NVK_MESH_SCAN_MODE_OFF / 4] =
+                per_launch_mode ? 0 : 1;
+ 
+@@ -6109,7 +6123,9 @@
+                cmd->state.gfx.descriptors;
+             nvk_descriptor_state_set_root(cmd, &task_desc, draw.draw_index,
+                                           per_launch_mode ? 0 :
+-                                          0x80000000u | batch_base);
++                                          0x80000000u |
++                                             ((batch & 0xfff) << 16) |
++                                             batch_base);
+             const uint32_t base_wg[3] = { batch_bx, batch_by, batch_bz };
+             const uint32_t group_count[3] = { batch_sx, batch_sy, batch_sz };
+             nvk_descriptor_state_set_root_array(cmd, &task_desc,
+@@ -6202,7 +6218,9 @@
+                P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW));
+                P_INLINE_DATA(p, 0 /* draw_index */);
+                nv_push_update_count(p, 4);
+-               nvk_cmd_buffer_push_indirect(cmd, view_scratch_addr, 16);
++               nvk_cmd_buffer_push_indirect(cmd,
++                  view_scratch_addr +
++                     (batch ? 16384 + ((batch & 0xfff) - 1) * 4 : 0), 16);
+             }
+             if (per_launch_mode)
+                break;
+@@ -6216,11 +6234,11 @@
+                   batch_bz += batch_sz;
+                   if (batch_bz >= z)
+                      break;
+-                  batch_sz = MIN2(z - batch_bz, 2047u);
++                  batch_sz = MIN2(z - batch_bz, batch_cap);
+                }
+-               batch_sy = MIN2(y - batch_by, 2047u / batch_sz);
++               batch_sy = MIN2(y - batch_by, batch_cap / batch_sz);
+             }
+-            batch_sx = MIN2(x - batch_bx, 2047u / (batch_sy * batch_sz));
++            batch_sx = MIN2(x - batch_bx, batch_cap / (batch_sy * batch_sz));
+             } /* batch loop */
+             first_view = false;
+          }
+@@ -6352,14 +6370,29 @@
+             const uint32_t draw_idx = base + i;
+ 
+             if (has_task) {
+-               /* Dispatch the emulated task shader for this draw
+-                * with grid dims from its indirect command, into a
+-                * fresh scratch allocation, then emit the GS draw
+-                * from the task scratch header (slot-0 dims and the
+-                * atomic total, the uniform-launch fallback: the
+-                * per-launch count is GPU-side only here).  The
+-                * count flag gates both the pre-Kepler compute
+-                * launch and the GS draw. */
++               /* Dispatch the emulated task shader for this
++                * draw in payload waves: the grid dims come
++                * from its indirect command (GPU-side only), so
++                * the launch count cannot cap the payload
++                * slots host-side.  Each wave re-dispatches the
++                * full grid with scratch mode word 2; the task
++                * shader returns early outside its wave
++                * [wave_base, wave_base+slots) and writes only
++                * that wave's payload slots, then the GS draw
++                * emits that wave from a fresh scratch.  Waves
++                * run up to the 4096-launch scan capacity;
++                * empty waves draw zero primitives (the atomic
++                * total stays 0).  The count flag gates both
++                * the task launch and the GS draw. */
++               const uint32_t emu_stride =
++                  cmd->state.gfx.mesh_task_shader->emu_payload_stride ?:
++                  16;
++               const uint32_t emu_slots =
++                  MAX2(32768u / emu_stride, 1u);
++               const uint32_t wave_count =
++                  (4096u + emu_slots - 1) / emu_slots;
++               for (uint32_t wave = 0; wave < wave_count; wave++) {
++               const uint32_t wave_base = wave * emu_slots;
+                struct nvk_cmd_mem *task_scratch_mem;
+                result = nvk_cmd_buffer_alloc_mem_size(
+                   cmd, false, NVK_MESH_SCRATCH_SIZE, &task_scratch_mem);
+@@ -6369,11 +6402,13 @@
+                }
+                const uint64_t task_scratch_addr =
+                   task_scratch_mem->mem->va->addr;
+-               memset(task_scratch_mem->mem->map, 0, 32768);
++               memset(task_scratch_mem->mem->map, 0, NVK_MESH_SCRATCH_SIZE);
+                ((uint32_t *)task_scratch_mem->mem->map)[1] = 1;
+-               /* Indirect task draws always use the GS slot scan
+-                * (per-launch params are GPU-side only here). */
+-               ((uint32_t *)task_scratch_mem->mem->map)[NVK_MESH_SCAN_MODE_OFF / 4] = 1;
++               /* Indirect task draws always use the GS slot
++                * scan (mode 2 = indirect waves; per-launch
++                * params are GPU-side only here). */
++               ((uint32_t *)task_scratch_mem->mem->map)[NVK_MESH_SCAN_MODE_OFF / 4] =
++                  2u | (wave_base << 8);
+                nvk_descriptor_state_set_root(cmd, &cmd->state.gfx.descriptors,
+                                              mesh_scratch_addr,
+                                              task_scratch_addr);
+@@ -6469,6 +6504,7 @@
+                P_INLINE_DATA(p, 0 /* draw_index */);
+                nv_push_update_count(p, 4);
+                nvk_cmd_buffer_push_indirect(cmd, task_scratch_addr, 16);
++               } /* indirect waves */
+                continue;
+             }
+ 
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -1255,6 +1255,9 @@
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
++   /* Capture before lowering rewrites task_payload_size. */
++   shader->emu_payload_stride = nir->info.task_payload_size;
++
+    if (!nir->info.io_lowered) {
+       nvk_lower_nir(dev, nir, info->flags, info->robustness,
+                   info->set_layout_count, info->set_layouts,
+--- a/src/nouveau/vulkan/nvk_shader.h
++++ b/src/nouveau/vulkan/nvk_shader.h
+@@ -137,6 +137,11 @@
+    struct nvk_bound_tex_map bound_tex_map;
+    struct nvk_bound_su_map bound_su_map;
+ 
++   /* Emulated task-as-compute payload stride (from the mesh
++    * GS transform); used by the mesh recording to cap launches
++    * per batch/wave at the payload slot count. 0 otherwise. */
++   uint32_t emu_payload_stride;
++
+    /* Only relevant for fragment shaders */
+    bool sample_shading_enable;
+    float min_sample_shading;

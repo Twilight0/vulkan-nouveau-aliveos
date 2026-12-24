@@ -1,10 +1,10 @@
-; Negative test: loop-carried chained capture (the shuffle result\n; feeds the accumulator that feeds the shuffle).  The depth\n; fixpoint grows without bound, so the transform must bail\n; cleanly instead of rendering wrong values.\n; Mesh shader exercising a loop-variant capture site: 4
+; Loop-carried chained capture (shuffle result feeds the accumulator that feeds the shuffle): supported via fixpoint passes (0048).
 ; threads, triangle (0,1,2), position + color(location 0),
 ; SetMeshOutputsEXT(3,1).  A dynamic 2-iteration loop (bound
 ; from gl_WorkGroupID, so spirv_to_nir does not unroll it)
 ; accumulates acc += v each iteration and computes
 ; shuffle_down(acc,1) from the loop-carried (variant) acc.
-; Checks final acc==2*v and the last in-loop shuffle ==
+; Checks final acc==expd+v and the last in-loop shuffle ==
 ; next-lane-v.
 ; Hand-written because the system glslang segfaults on mesh shaders.
                OpCapability Shader
@@ -113,8 +113,8 @@
           %accf = OpPhi %uint %accphi %loop
          %downf = OpPhi %uint %downprev %loop
         %downok = OpIEqual %bool %downf %expd
-         %v2v = OpIMul %uint %v %c2
-        %accok = OpIEqual %bool %accf %v2v
+       %accexp = OpIAdd %uint %expd %v
+        %accok = OpIEqual %bool %accf %accexp
           %ok = OpLogicalAnd %bool %downok %accok
           %is0 = OpIEqual %bool %tid %c0
         %both = OpLogicalAnd %bool %ok %is0

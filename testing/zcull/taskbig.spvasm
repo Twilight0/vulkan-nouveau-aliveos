@@ -1,0 +1,60 @@
+; Task shader for the large-payload cases: payload is
+; uint[64] (256B stride, 128 payload slots), each task
+; workgroup stores payload = gl_WorkGroupID.x at index 0
+; (and the tail index 63) and emits one mesh workgroup.
+; With 200 launches only launch 199's payload raises the
+; triangle in meshbig.spvasm.  Exercises payload-slot
+; batching on the direct path and payload waves on the
+; indirect path (200 launches > 128 slots).
+               OpCapability MeshShadingEXT
+               OpExtension "SPV_EXT_mesh_shader"
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint TaskEXT %main "main" %gl_LocalInvocationID %outPayload %wgid
+               OpExecutionMode %main LocalSize 4 1 1
+               OpSource GLSL 450
+               OpSourceExtension "GL_EXT_mesh_shader"
+               OpName %main "main"
+               OpName %gl_LocalInvocationID "gl_LocalInvocationID"
+               OpName %outPayload "outPayload"
+               OpDecorate %gl_LocalInvocationID BuiltIn LocalInvocationId
+               OpDecorate %wgid BuiltIn WorkgroupId
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_LocalInvocationID = OpVariable %_ptr_Input_v3uint Input
+%ptrInputv3uint = OpTypePointer Input %v3uint
+       %wgid = OpVariable %ptrInputv3uint Input
+     %uint_0 = OpConstant %uint 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+       %bool = OpTypeBool
+     %uint_64 = OpConstant %uint 64
+ %arr_payload = OpTypeArray %uint %uint_64
+%_ptr_Workgroup_arr = OpTypePointer TaskPayloadWorkgroupEXT %arr_payload
+ %_ptr_Workgroup_uint = OpTypePointer TaskPayloadWorkgroupEXT %uint
+ %outPayload = OpVariable %_ptr_Workgroup_arr TaskPayloadWorkgroupEXT
+     %uint_63 = OpConstant %uint 63
+     %uint_1 = OpConstant %uint 1
+     %uint_4 = OpConstant %uint 4
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_4 %uint_1 %uint_1
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+         %12 = OpAccessChain %_ptr_Input_uint %gl_LocalInvocationID %uint_0
+         %13 = OpLoad %uint %12
+         %15 = OpIEqual %bool %13 %uint_0
+               OpSelectionMerge %17 None
+               OpBranchConditional %15 %16 %17
+         %16 = OpLabel
+        %28 = OpLoad %v3uint %wgid
+         %29 = OpCompositeExtract %uint %28 0
+         %31 = OpAccessChain %_ptr_Workgroup_uint %outPayload %uint_0
+               OpStore %31 %29
+         %32 = OpAccessChain %_ptr_Workgroup_uint %outPayload %uint_63
+               OpStore %32 %29
+               OpEmitMeshTasksEXT %uint_1 %uint_1 %uint_1 %outPayload
+         %17 = OpLabel
+               OpReturn
+               OpFunctionEnd
