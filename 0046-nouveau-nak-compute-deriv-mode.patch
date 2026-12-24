@@ -6,11 +6,9 @@
 # with a derivative group always execute full quads (or a
 # linear group), so select NonDivergent there, mirroring the
 # Blackwell+ selection.  Derivative values are then correct
-# on Maxwell; advertising VK_KHR_compute_shader_derivatives
-# on MAXWELL_A additionally requires fixing a NAK scheduling
-# bug where a shuffle before an indexed SSBO store loses the
-# store index (all lanes store to element 0), so the feature
-# gates stay at TURING_A for now.
+# on Maxwell.  Advertising
+# VK_KHR_compute_shader_derivatives on MAXWELL_A is done in
+# 0047.
 #
 --- a/src/nouveau/compiler/nak/from_nir.rs
 +++ b/src/nouveau/compiler/nak/from_nir.rs

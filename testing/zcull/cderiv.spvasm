@@ -1,0 +1,43 @@
+; Compute derivative_group_quads test: buf[lid] = dFdx(float(lid)) + dFdy(float(lid)) = 9
+OpCapability Shader
+OpCapability ComputeDerivativeGroupQuadsKHR
+OpExtension "SPV_KHR_compute_shader_derivatives"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %lid %buf
+OpExecutionMode %main LocalSize 8 8 1
+OpExecutionMode %main DerivativeGroupQuadsKHR
+OpSource GLSL 450
+OpName %main "main"
+OpName %lid "lid"
+OpName %buf "buf"
+OpMemberName %Buf 0 "o"
+OpDecorate %Buf Block
+OpMemberDecorate %Buf 0 Offset 0
+OpDecorate %arr64 ArrayStride 4
+OpDecorate %buf DescriptorSet 0
+OpDecorate %buf Binding 0
+OpDecorate %lid BuiltIn LocalInvocationIndex
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%ptrInUint = OpTypePointer Input %uint
+%lid = OpVariable %ptrInUint Input
+%c64 = OpConstant %uint 64
+%c0 = OpConstant %uint 0
+%arr64 = OpTypeArray %float %c64
+%Buf = OpTypeStruct %arr64
+%ptrSSBOBuf = OpTypePointer StorageBuffer %Buf
+%buf = OpVariable %ptrSSBOBuf StorageBuffer
+%ptrSSBOF = OpTypePointer StorageBuffer %float
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%idx = OpLoad %uint %lid
+%v = OpConvertUToF %float %idx
+%dx = OpDPdx %float %v
+%dy = OpDPdy %float %v
+%sum = OpFAdd %float %dx %dy
+%ptr = OpAccessChain %ptrSSBOF %buf %c0 %idx
+OpStore %ptr %sum
+OpReturn
+OpFunctionEnd
