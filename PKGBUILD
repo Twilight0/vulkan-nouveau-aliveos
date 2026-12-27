@@ -95,6 +95,7 @@ source=(
   "0033-nouveau-nvk-cooperative-matrix-replication.patch"
   "0034-nouveau-nak-fp64-atomics-cas-lowering.patch"
   "0035-nouveau-nak-compute-deriv-mode.patch"
+  "0036-nouveau-nvk-draw-indirect-count-pre-turing.patch"
 )
 
 # Rust crates required by Mesa NVK / NAK subprojects (Mesa 26.3.2)
@@ -175,6 +176,7 @@ sha256sums=('a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d'
             'd3d19c84d7de350c6bd73d335ebb113efe5715618dc1d33b2b9c1663118acc97'
             '4a80a9fd432ff9a3ae68d018e48dfc228474b0338c23d62af9204426d07b4641'
             'f966171147719e0c3786c68741812f39e09d308c8bc4ee6cad550a5aebbb1f1f'
+            '56ecf287860ea97a771cb91f842ed46ba09f534a372d40b10e4b76d4be5ab7d3'
             'b8aa498d22c9bbaf482329839bc5620c46be275a19a812e9a22a2b07529a642a'
             '67914ab451f3bfd2e69e5e9d2ef3858484e7074d63f204fd166ec391b54de21d'
             'ed646292ffc8188ef8ea4d1e0e0150fb15a5c2e12ad9b8fc191ae7a8a7f3c4b9'
