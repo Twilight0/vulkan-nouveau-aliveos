@@ -1469,3 +1469,21 @@ Tracked here rather than bundling a separate `mesa/` tree inside `nouveau-dkms`:
     - Skipping `nir_opt_large_constants` alone still hits `DeviceLost` on `first_instance.triangle_list`; skipping `record_descriptor_cbuf_use` (`NVK_CBUF_TYPE_DESC_SET`) passes `first_instance.triangle_list`/`triangle_list_multi_draw` but fails `triangle_strip` and faults `PAGE_NOT_PRESENT` READ at `0x960000` on `no_first_instance.triangle_list` (and breaks `vk_smoke [7],[8]`).
     - Adding `NV90C0 INVALIDATE_SHADER_CACHES` (WFI) in `nvk_cmd_dispatch_fermi_setup` or `NV9097 INVALIDATE_SHADER_CACHES` in `nvk_cmd_flush_gfx_cbufs` did not resolve the multi-test sequence hang.
   - **Tooling**: Added [testing/run_deqp_tty.sh](file:///home/twilight/Projects/vulkan-nouveau-aliveos/testing/run_deqp_tty.sh) for isolated TTY CTS runs logging to `/var/tmp/deqp_tty.log`.
+
+---
+
+## 15. Follow-Up PR Queue (`#16`–`#18`)
+
+- [ ] **PR #17 — NAK Tooling, Scheduling, Uniform-If Flattening & Versioned Fermi `TIC`/`TSC` Flushes** (open; not merged in `1:26.3.2-3`):
+  - `0038-nouveau-nvk-nir-dump-and-replay.patch`: NIR shader dump/replay tooling (architecture-specific `nir_serialize` format).
+  - `0039-nouveau-nak-prepass-reject-cycle-worse-orders.patch`: Reject `opt_instr_sched_prepass` candidate orders with higher estimated static cycles than the original schedule (GM108 `vk_gamefill`: `62,440` → `16,218` static cycles).
+  - `0040-nouveau-nak-cycles-stats-logging.patch`: Honor `NAK_DEBUG=cycles` in the per-shader summary and add optional `NAK_STATS_FILE` logging (`instrs >= 100`).
+  - `0041-nouveau-nvk-flatten-uniform-ifs.patch`: Flatten small warp-uniform `nir_if` blocks into straight-line code / selects.
+  - `0043-nouveau-nvk-fermi-tex-cache-flush-invalidate.patch`: Replace `0027`'s unconditional `TIC`/`TSC` flushes with versioned `dev->images`/`dev->samplers` descriptor tables and usage-gated cross-engine invalidation (needs `GF106` validation before replacing `0027`).
+- [ ] **PR #16 — Mesh/Task Shader Emulation via GS** (kept open; needs standalone rebase onto `main` after `0042`).
+- [ ] **PR #18 Remaining Patches (`0044`–`0048`)** (`0049`–`0051` landed as `0040`–`0042` in `1:26.3.2-3`; remaining need standalone rebase & testing):
+  - `0044-nouveau-nvk-barycentric-emulation.patch`: Pre-Turing GS-based `VK_KHR_fragment_shader_barycentric` emulation (including `at_sample`).
+  - `0045-nouveau-nvk-divergent-texture-waterfall.patch`: Divergent (per-lane) texture descriptor index waterfalling on pre-Volta.
+  - `0046-nouveau-nak-xmad-integer-dot-lowering.patch`: Lower 4x8 / 2x16 integer dot products with Maxwell/Pascal `XMAD`.
+  - `0047-nouveau-nak-flatten-divergent-ifs.patch`: Flatten small divergent ifs with pure-ALU/texelfetch bodies (depends on PR #17's `0041`).
+  - `0048-nouveau-nvk-frame-stats-logging.patch`: Env-gated `NVK_DEBUG=frame_stats` counters.

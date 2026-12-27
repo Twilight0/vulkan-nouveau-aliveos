@@ -4,6 +4,44 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-3] - 2026-12-27 *(unreleased — PRs #11–#18 triage)*
+
+### Merged / Rebased Changes (PRs `#11`–`#15`, `#18`)
+- **`testing/zcull/*` (from PR `#11`)**:
+  - Cherry-picked all 20 ZCULL test files (conservative depth hints, stencil/zcull, `s8copy`, `zwide`, SPV fixtures, and `run.sh`).
+- **`0029-nouveau-nvk-draw-indirect-count-pre-turing.patch` (updated from PR `#15`'s `0036`)**:
+  - Adds the `maxDrawCount == 1` single-draw fast path (`NVK_MME_SET_DRAW_COUNT` + `NVK_MME_DRAW[_INDEXED]_IF_COUNTED`) avoiding the compute pre-pass when there is no enclosing conditional render, and folds in pre-Turing DGC `DRAW_COUNT`/`DRAW_INDEXED_COUNT` expansion (`deviceGeneratedCommandsMultiDrawIndirectCount` on `MAXWELL_A+`).
+- **`0031-nouveau-nak-compute-deriv-mode.patch` (updated from PR `#14`'s `0035`)**:
+  - Backported the `self.sm.sm() >= 50` gate on `TexDerivMode::NonDivergent` so `SM20`/`SM32` keep their prior `Auto` behavior (extension enablement stays separated in `0032`).
+- **`0034`–`0037` (rebased from PR `#12`'s `0026`–`0029`, gated to `SM50+`)**:
+  - `0034-nouveau-nak-elide-uniform-if-sync-and-thread-jumps.patch`
+  - `0035-nouveau-nak-post-ra-mov-prop.patch` (adds `opt_mov_prop.rs`)
+  - `0036-nouveau-nak-constant-copy-cse.patch` (adds `opt_copy_cse.rs`)
+  - `0037-nouveau-nak-gate-new-passes-by-sm.patch`: gates `opt_copy_cse`, `opt_mov_prop`, and pre-Volta `opt_jump_thread` to `sm >= 50`; Fermi/Kepler keep their tested pipeline.
+- **`0038`–`0039` (rebased from PR `#14`'s `0032`–`0033`, `MAXWELL_A`-only)**:
+  - `0038-nouveau-nvk-conservative-raster-gs-emulation.patch`: GS-based `VK_EXT_conservative_rasterization` emulation on `MAXWELL_A` (preserving `0028`'s `&& state_tmp.ia` null guard in `vk_pipeline.c`).
+  - `0039-nouveau-nvk-cooperative-matrix-replication.patch`: full-replication `4x4` float32 `VK_KHR_cooperative_matrix` lowering on `MAXWELL_A` (`< PASCAL_A`), preserving `0032`'s `MAXWELL_A` gate on `KHR_compute_shader_derivatives`.
+- **`0040`–`0042` (rebased from PR `#18`'s `0050`, `0051`, `0049`)**:
+  - `0040-nouveau-nvk-cache-sync-error-check.patch`: caches `NVK_SYNC_ERROR_CHECK` in a static tri-state per process.
+  - `0041-nouveau-nvk-gate-literal-cbuf-reservation.patch`: gates `nir_has_promotable_literals()` cbuf slot reservation to `cls_eng3d >= MAXWELL_A`.
+  - `0042-nouveau-nvk-gate-fermi-compute-invalidation.patch`: rebased onto `0033`; emits `NV90C0 INVALIDATE_SHADER_CACHES_NO_WFI` only when `shader_changed || emitted_cbuf`.
+- **Verification on `GF106` (`NVC3`)**:
+  - Full `0001`–`0042` queue verified `patch -Np1 --fuzz=0` on pristine `mesa-26.3.2` and built cleanly (`libvulkan_nouveau.so`).
+  - `vk_smoke`: `20/20` `PASS`, `1` skipped (`compute_fp16_ssbo`) — `ALL SMOKE TESTS PASSED`.
+  - `bench_compute_dispatch 10000`: `PASS` (`0001`–`0041`: `43,308.2` / `40,038.5 disp/s`; with `0042`: `46,120.0` / `39,039.6 disp/s`, `97.4%`/`98.1%` busy).
+  - `bench_count 2000 1 1 1` (fresh pools): `PASS 2000/2000`.
+  - `dEQP-VK.draw.renderpass.indirect_draw.*`: `118/118` supported `PASS` (`0` fail).
+  - `dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.indirect_draw.*data_from_compute.*`: `22/22` supported `PASS` (`0` fail).
+  - `dEQP-VK.compute.pipeline.basic.*`: `74/74` supported `PASS` (`0` fail).
+  - `dEQP-VK.compute.pipeline.indirect_dispatch.*`: `36/36` `PASS` (`0` fail).
+  - `dEQP-VK.image.load_store.with_format.2d.*`: `39/39` supported `PASS` (`0` fail).
+  - Zero GPU faults/traps/timeouts/`DATA_ERROR`/`SCHED_ERROR` in `journalctl -k`.
+
+### Packaging
+- `pkgrel` bumped (`1:26.3.2-2` -> `1:26.3.2-3`), `0034`–`0042` added to `source`, checksums and `.SRCINFO` updated.
+
+---
+
 ## [1:26.3.2-2] - 2026-12-25
 
 ### Curated Tier 1 & Tier 2 Fixes (`0019` fix, `0023`–`0032`)

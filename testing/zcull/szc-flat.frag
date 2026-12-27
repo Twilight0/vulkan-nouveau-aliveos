@@ -1,0 +1,6 @@
+#version 450
+layout(push_constant) uniform PC { float id; float z; float fz; } pc;
+layout(location=0) out vec4 o;
+void main() {
+    o = vec4(floor(pc.id) / 255.0, 0.0, 0.0, 1.0);
+}
