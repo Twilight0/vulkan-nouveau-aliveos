@@ -208,7 +208,7 @@ This estimate is **not** verified — it needs the benchmark in §3.5.
 
 **Step 4 — [x] Dedupe TIC/TSC and SU uploads** (`fermi_tex` / `fermi_su` per-command-buffer cache in `nvk_cmd_buffer_emit_bound_tex()` / `nvk_cmd_buffer_emit_bound_su()`, covering both `nvk_cmd_draw.c` and `nvk_cmd_dispatch.c`).
 
-- [ ] **Step 4b — Deduplicate Compute `CB0`..`CB15` Bindings & Audit `WAIT_REF_COUNT(1)` / Barrier WFIs** (`nvk_cmd_dispatch.c`, `nvk_cmd_buffer.c`): cache `0x90c0` constant buffer bindings per compute slot (skipping unchanged `SET_CONSTANT_BUFFER_SELECTOR_A/B/C` + `BIND_CONSTANT_BUFFER`), and verify whether `WAIT_REF_COUNT(1)` after `END_GRID` is only needed on barriers or indirect dispatches.
+- [x] **Step 4b (CB dedupe) — Deduplicate Compute `CB0`..`CB15` Bindings** (`0026-nouveau-nvk-dedupe-fermi-compute-cb-bindings.patch`, `nvk_cmd_dispatch.c`, `nvk_cmd_draw.c`): caches `0x90c0` constant buffer bindings per compute slot and invalidates on `nvk_cmd_flush_gfx_state()`. *(Remaining sub-item: audit whether `WAIT_REF_COUNT(1)` after `END_GRID` is only needed on barriers or indirect dispatches.)*
 
 **Step 5 — Only then tune `SM20` instruction scheduling.** Latency hiding and
 dual-issue pairing matter only once the queue stops draining between
@@ -1373,13 +1373,7 @@ whatever breaks probably scales with descriptor churn.
       (nearest/linear × equal/select/bias). Find which single case poisons the
       following compute dispatch. Mechanical, safe, no upscaler needed.
 
-- [ ] **Descriptor slot reuse across command buffers.** NVK caches `TIC`/`TSC`
-      per command buffer (`fermi_tex[stage][128]`, §8.1). Confirm the cache is
-      keyed on everything that distinguishes two bindings — texture, sampler,
-      format, offset, array index — and that heap slot reuse (a freed
-      `desc_index` reassigned with different content) invalidates it. Note that
-      **disabling the cache did not fix it** (`0012`), so this is a secondary
-      suspect, not the primary one.
+- [x] **Descriptor slot reuse & 3D/compute TIC/TSC aliasing (`0027`).** `0027-nouveau-nvk-fermi-tex-cache-flush-invalidate.patch` unconditionally emits `TSC_FLUSH`/`TIC_FLUSH` in `nvk_cmd_buffer_emit_bound_tex()` (covering in-place descriptor heap updates) and cross-invalidates Fermi 3D/compute `fermi_tex`/`fermi_su` caches across engine switches. *(Confirmed `compute_fp16_tex` / `compute_globalid_2d` remain separate primary issues.)*
 
 - [ ] **Compare against Gallium's known-good path.** `nvc0_tex.c` /
       `nv50_ir_lowering_nvc0.cpp` emit `TIC`/`TSC` correctly on this hardware.
@@ -1457,3 +1451,21 @@ Tracked here rather than bundling a separate `mesa/` tree inside `nouveau-dkms`:
   - Rebased the patch queue (`0001`–`0017`) onto Mesa `26.3.2`; all patches apply with `patch -Np1 --fuzz=0`.
 - [ ] **Optional Benchmark Tool (`vk-offscreen`)**
   - Consider adopting `offscreen-compress` (`vk-offscreen`) under `testing/` for dedicated non-swapchain compression A/B measurements.
+
+---
+
+## 14. Fermi `indexed_data_from_compute.indirect_draw_instanced` Multi-Test Hang
+
+- [x] **Fix silent `job timeout` / `SCHED_ERROR 0d` on `dEQP-VK.draw.renderpass.indirect_draw.indexed_data_from_compute.indirect_draw_instanced.first_instance.triangle_list` (multi-test sequence)** — fixed in `0033-nouveau-nvk-fermi-sync-cb-selector.patch` (`1:26.3.2-2`).
+  - **Root cause (`GF106M`)**: `NV9097` (`subch 0`) and `NV90C0` (`subch 1`) share `SET_CONSTANT_BUFFER_SELECTOR_{A,B,C}` (`0x2380..0x2388`), while `NV90C0 BIND_CONSTANT_BUFFER` (`0x1694`) requires a prior `NV90C0` write. Programming only `NV90C0` left stale selector state across 3D/compute transitions, causing `NegateData.comp` to skip negating `0x745000` (leaving `~indexCount = 0xFFFFFFFC` and hanging `DRAW_IND`).
+  - **Fix (`0033`)**: On graphics queues, prime `NV90C0` with `dev->fermi_cb0_addr` + `WAIT_FOR_IDLE`, then write the target CB via `NV9097` + `WAIT_FOR_IDLE` before `NV90C0 BIND_CONSTANT_BUFFER`. (`dev->zero_page` at `0x1000` failed with `PAGE_NOT_PRESENT` at `0x0` after ~125–377 distinct binds; `dev->fermi_cb0_addr` passed `5,000/5,000` fresh pools and `50,000` dispatches.)
+  - **Follow-up (perf)**: Graphics-queue compute dispatches dropped from `~82k/71k disp/s` to `46.5k/40.2k disp/s` (`bench_compute_dispatch 10000`, clean release build) due to the two `WFI`s + subchannel switch per CB bind; compute-only queues are unaffected.
+  - **Follow-up (separate issue)**: `dEQP-VK.draw.dynamic_rendering.partial_secondary_cmd_buff.indirect_draw.*data_from_compute.*` still reports 8 non-hanging `Fail`s (`primary_cmd_buff` passes with zero hangs/faults).
+  - **Symptom (`GF106M`)**: Running `indirect_draw_instanced.first_instance.triangle_list` **alone** passes (`1/1` in `0.24s`). Running `dEQP-VK.draw.renderpass.indirect_draw.indexed_data_from_compute.*` sequentially passes the first 6 supported cases (`indirect_draw.*`, `indirect_draw_first_instance.*`), then hangs silently on `indirect_draw_instanced.first_instance.triangle_list` (`VK_ERROR_DEVICE_LOST at vktDrawIndirectTest.cpp:1460`, kernel `job timeout`, `nvkm_runl_preempt_wait` timeout, `fifo: SCHED_ERROR 0d`, zero `PGRAPH` traps).
+  - **Bisection**: Confirmed pre-existing in `0001`–`0022` (`1:26.3.2-1` baseline) after reverting `0023`–`0032` (`run_deqp_tty.sh` reproduced the exact `13:35:54` channel 3 kill on `0001`–`0022`). Non-compute indirect draws (`dEQP-VK.draw.renderpass.indirect_draw.indexed.indirect_draw.*` `5/5`, `indexed.indirect_draw_instanced.*` `6/6`) and compute-only (`dEQP-VK.compute.pipeline.basic.*` `74/74`) pass.
+  - **Root-cause narrowing**:
+    - `NVK_DEBUG=no_cbuf` passes `12/12` on `indexed_data_from_compute.*`, **but** breaks `dEQP-VK.compute.pipeline.basic.copy_image_to_ssbo_large` (`DeviceLost`) and `vk_smoke [7],[8]` (`compute_ssbo` -> `compute_tex_dyn_txs`, `PAGE_NOT_PRESENT` READ at `0x0`), so `no_cbuf` is not a viable global workaround.
+    - Graphics-only `no_cbuf` passes `first_instance.triangle_list`/`triangle_list_multi_draw`/`triangle_strip` but hits `gr: TRAP ... [OOR_ADDR]` on `no_first_instance.triangle_list` (whose compute shader uses `c[2]` `NVK_CBUF_TYPE_DESC_SET`).
+    - Skipping `nir_opt_large_constants` alone still hits `DeviceLost` on `first_instance.triangle_list`; skipping `record_descriptor_cbuf_use` (`NVK_CBUF_TYPE_DESC_SET`) passes `first_instance.triangle_list`/`triangle_list_multi_draw` but fails `triangle_strip` and faults `PAGE_NOT_PRESENT` READ at `0x960000` on `no_first_instance.triangle_list` (and breaks `vk_smoke [7],[8]`).
+    - Adding `NV90C0 INVALIDATE_SHADER_CACHES` (WFI) in `nvk_cmd_dispatch_fermi_setup` or `NV9097 INVALIDATE_SHADER_CACHES` in `nvk_cmd_flush_gfx_cbufs` did not resolve the multi-test sequence hang.
+  - **Tooling**: Added [testing/run_deqp_tty.sh](file:///home/twilight/Projects/vulkan-nouveau-aliveos/testing/run_deqp_tty.sh) for isolated TTY CTS runs logging to `/var/tmp/deqp_tty.log`.

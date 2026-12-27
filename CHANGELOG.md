@@ -4,6 +4,45 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-2] - 2026-12-25
+
+### Curated Tier 1 & Tier 2 Fixes (`0019` fix, `0023`–`0032`)
+- **`0019-nouveau-nak-promote-literals-to-constant-bank.patch`** (`nvk_cmd_draw.c`):
+  - Fixed a live constant-bank aliasing bug: `NVK_CBUF_TYPE_SHADER_DATA` keys are identical across shaders even though the bound buffer address is per-shader (driver constants + NAK-promoted literals). Always mark `NVK_CBUF_TYPE_SHADER_DATA` slots dirty on shader bind so `c[1]` never points at the previous shader's data.
+- **`0023-nouveau-nvk-zcull-conservative-depth-hints.patch`** (backport of upstream Mesa MR `!46195` commit `6d4d60f1`):
+  - Propagates `layout(depth_less)` / `layout(depth_greater)` through NAK into `SET_ZCULL_BOUNDS` min/max flags instead of always marking both bounds unbounded when writing `gl_FragDepth`.
+- **`0024-nouveau-nvk-zcull-transfer-invalidate.patch`**:
+  - Allows `TRANSFER_DST` depth images (e.g., DXVK depth buffers) to allocate ZCULL storage on devices where every transfer/compute queue also supports graphics, invalidating stale ZCULL summaries via an internal `DONT_CARE` pass after depth copies, blits, and resolves.
+- **`0025-nouveau-nvk-zcull-max-region-width.patch`** (`nil/zcull.rs`):
+  - Clamps `SET_ZCULL_REGION_SIZE` width to the 14-bit hardware limit (`16384`) so `16369..16384`-wide depth targets do not round up to `16416` and fault with `DATA_ERROR INVALID_VALUE`.
+- **`0026-nouveau-nvk-dedupe-fermi-compute-cb-bindings.patch`** (`nvk_cmd_buffer.h`, `nvk_cmd_dispatch.c`, `nvk_cmd_draw.c`):
+  - Deduplicates Fermi compute `CB0`..`CB15` (`NV90C0`) constant-buffer bindings across consecutive dispatches and invalidates the cache on `nvk_cmd_flush_gfx_state()` (`TODO.md` Step 4b).
+- **`0027-nouveau-nvk-fermi-tex-cache-flush-invalidate.patch`** (`nvk_cmd_buffer.c`, `nvk_cmd_dispatch.c`, `nvk_cmd_draw.c`):
+  - Always flushes Fermi `TIC`/`TSC` caches in `nvk_cmd_buffer_emit_bound_tex()` (covering in-place descriptor heap updates under unchanged indices) and cross-invalidates Fermi 3D/compute `fermi_tex`/`fermi_su` caches across engine switches.
+- **`0028-nouveau-nvk-enable-vulkan-1.4-maxwell-host-image-copy.patch`**:
+  - Enables Vulkan `1.4`, `VK_EXT_host_image_copy` (staging-buffer GPU path for tiled Maxwell images), `VK_EXT_device_generated_commands`, and `shaderOutputLayer`/`shaderOutputViewportIndex` (with pre-Maxwell-B GS forwarding emulation, guarded by `state_tmp.ia != NULL`) on `MAXWELL_A+`.
+- **`0029-nouveau-nvk-draw-indirect-count-pre-turing.patch`**:
+  - Implements `VK_KHR_draw_indirect_count` / `drawIndirectCount` on `MAXWELL_A+` via a cached compute pre-pass + `SET_GLOBAL_RENDER_ENABLE` + existing pre-Turing indirect draw macros.
+- **`0030-nouveau-nak-fp64-atomics-maxwell.patch`**:
+  - Routes pre-Turing (`SM50`/`SM60`) global/SSBO `float64` atomics through `nir_lower_atomics` CAS loops instead of hitting the SM50 encoder panic, advertising `shaderBufferFloat64Atomics`/`AtomicAdd` and `shaderSharedFloat64Atomics`/`AtomicAdd` on `MAXWELL_A+`.
+- **`0031-nouveau-nak-compute-deriv-mode.patch` & `0032-nouveau-nvk-compute-derivatives-maxwell.patch`**:
+  - Selects `TexDerivMode::NonDivergent` for compute stages in NAK and advertises `VK_KHR_compute_shader_derivatives` / `VK_NV_compute_shader_derivatives` (`computeDerivativeGroupQuads`/`Linear`) on `MAXWELL_A+`.
+- **`0033-nouveau-nvk-fermi-sync-cb-selector.patch`** (`nvk_cmd_dispatch.c`):
+  - Fixes **TODO §14**: Fermi (`GF106` / `NVC3`) multi-test hang (`job timeout` / `SCHED_ERROR 0d`) in `dEQP-VK.draw.renderpass.indirect_draw.indexed_data_from_compute.*` and `draw.dynamic_rendering.primary_cmd_buff.indirect_draw.*data_from_compute.*` (pre-existing in `1:26.3.2-1`).
+  - On graphics queues, primes `NV90C0` `SET_CONSTANT_BUFFER_SELECTOR_{A,B,C}` with `dev->fermi_cb0_addr` + `WAIT_FOR_IDLE`, then programs the target constant buffer through `NV9097` + `WAIT_FOR_IDLE` before binding on `NV90C0`. Uses `dev->fermi_cb0_addr` instead of `dev->zero_page` (`0x1000`), which triggered deterministic `PAGE_NOT_PRESENT` at `0x0` after ~125–377 distinct bindings.
+  - Note: compute-only queues and Maxwell+ are untouched; graphics-queue compute dispatches trade throughput (`46.5k/40.2k disp/s` on `bench_compute_dispatch 10000` vs `~82k/71k disp/s`) for correctness/stability due to the two `WFI`s + subchannel switch per CB bind.
+- **Verification on `GF106` (`NVC3`)**:
+  - Full `0001`–`0033` queue verified `patch -Np1 --fuzz=0` on `mesa-26.3.2` and packaged cleanly via `makepkg -Cf` (`vulkan-nouveau-aliveos-1:26.3.2-2-x86_64.pkg.tar.zst`).
+  - `dEQP-VK.draw.renderpass.indirect_draw.*`: `118/118` supported `PASS` (`0` fail; `indexed_data_from_compute.*` `12/12` ×3, `G1,C1` `2/2`).
+  - `dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.indirect_draw.*data_from_compute.*`: `22/22` supported `PASS` (`0` fail). Full `dynamic_rendering.*indirect_draw.*data_from_compute.*`: `36/44` supported `PASS`, zero hangs/faults (8 non-hanging failures all in `partial_secondary_cmd_buff`).
+  - `dEQP-VK.compute.pipeline.basic.*`: `74/74` supported `PASS`; `dEQP-VK.compute.pipeline.indirect_dispatch.*`: `36/36` `PASS`.
+  - `bench_compute_dispatch 10000` (clean build): `PASS` (`46,526.4 disp/s` no_barrier, `40,162.3 disp/s` with_barrier, `expected 256, got 256`, `97.4%/97.7%` busy, zero kernel errors). Probe build also passed `50000` dispatches (`34.9k/32.8k disp/s`).
+  - `bench_count` (scratch): `2000/2000` `PASS` (`batch=1` new pool, clean build); `5000/5000` `PASS` across reuse pool and `batch=10` new pool (probe build).
+  - `vk_smoke`: `20/20` `PASS`, `1` skipped (`compute_fp16_ssbo`) — `ALL SMOKE TESTS PASSED`.
+  - Installed system ICD (`/usr/lib/libvulkan_nouveau.so`): `vk_smoke` `ALL SMOKE TESTS PASSED`, `G1,C1` `2/2` `PASS`, `bench_compute_dispatch 1000` `PASS` (`43,647.9/41,837.2 disp/s`), zero kernel errors.
+
+---
+
 ## [1:26.3.2-6] - 2026-12-15
 
 ### Pre-Turing Vertex UBO Constant-Bank Promotion (`0022`)
