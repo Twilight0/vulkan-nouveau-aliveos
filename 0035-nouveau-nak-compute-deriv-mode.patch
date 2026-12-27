@@ -1,0 +1,74 @@
+# NAK: use non-divergent derivative mode for compute shaders.
+#
+# TexDerivMode::Auto treats non-fragment stages as partial
+# quads and yields DEFAULT_PARTIAL (typically zero) for
+# compute derivatives on Volta-and-earlier.  Compute stages
+# with a derivative group always execute full quads (or a
+# linear group), so select NonDivergent there, mirroring the
+# Blackwell+ selection.  Derivative values are then correct
+# on Maxwell.  Also advertise VK_KHR_compute_shader_derivatives
+# and VK_NV_compute_shader_derivatives (including the
+# computeDerivativeGroupQuads/Linear features) on MAXWELL_A
+# (verified on GM108: dFdx(float(lid)) + dFdy(float(lid)) is
+# 9.0 for every lane of an 8x8 workgroup).  Mesh/task
+# derivative groups stay unadvertised.  The NonDivergent
+# selection is gated to SM50+ (the range where the features are
+# advertised); SM20/SM32 keep the Auto behavior they had.
+#
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -2500,7 +2500,10 @@
+ 
+                     // Starting with Blackwell, the shader stage now affects
+                     // fswzadd so we need to use fswzadd.ndv
+-                    let deriv_mode = if self.sm.sm() >= 100 {
++                    let deriv_mode = if self.sm.sm() >= 100 ||
++                                        (self.sm.sm() >= 50 &&
++                                         matches!(self.info.stage, ShaderStageInfo::Compute(_)))
++                    {
+                         TexDerivMode::NonDivergent
+                     } else {
+                         TexDerivMode::Auto
+@@ -2561,7 +2564,10 @@
+ 
+                     // Starting with Blackwell, the shader stage now affects
+                     // fswzadd so we need to use fswzadd.ndv
+-                    let deriv_mode = if self.sm.sm() >= 100 {
++                    let deriv_mode = if self.sm.sm() >= 100 ||
++                                        (self.sm.sm() >= 50 &&
++                                         matches!(self.info.stage, ShaderStageInfo::Compute(_)))
++                    {
+                         TexDerivMode::NonDivergent
+                     } else {
+                         TexDerivMode::Auto
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -121,7 +121,7 @@
+       .KHR_bind_memory2 = true,
+       .KHR_buffer_device_address = true,
+       .KHR_calibrated_timestamps = true,
+-      .KHR_compute_shader_derivatives = info->cls_eng3d >= TURING_A,
++      .KHR_compute_shader_derivatives = info->cls_eng3d >= MAXWELL_A,
+       .KHR_cooperative_matrix = info->cls_eng3d >= MAXWELL_A,
+       .KHR_copy_commands2 = true,
+       .KHR_copy_memory_indirect = info->cls_eng3d >= KEPLER_A,
+@@ -327,7 +327,7 @@
+       .GOOGLE_hlsl_functionality1 = true,
+       .GOOGLE_user_type = true,
+       .MESA_image_alignment_control = true,
+-      .NV_compute_shader_derivatives = info->cls_eng3d >= TURING_A,
++      .NV_compute_shader_derivatives = info->cls_eng3d >= MAXWELL_A,
+       .NV_shader_atomic_float16_vector = info->cls_eng3d >= TURING_A,
+       .NV_shader_sm_builtins = true,
+       .NVX_image_view_handle = info->cls_eng3d >= MAXWELL_A, /* needs true bindless descriptors */
+@@ -512,8 +512,8 @@
+       .cooperativeMatrixRobustBufferAccess = false,
+ 
+       /* VK_KHR_compute_shader_derivatives */
+-      .computeDerivativeGroupQuads = info->cls_eng3d >= TURING_A,
+-      .computeDerivativeGroupLinear = info->cls_eng3d >= TURING_A,
++      .computeDerivativeGroupQuads = info->cls_eng3d >= MAXWELL_A,
++      .computeDerivativeGroupLinear = info->cls_eng3d >= MAXWELL_A,
+ 
+       /* VK_KHR_device_address_commands */
+       .deviceAddressCommands = true,
