@@ -4,7 +4,7 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
-## [1:26.3.2-3] - 2026-12-27 *(unreleased — PRs #11–#18 triage)*
+## [1:26.3.2-3] - 2026-12-27
 
 ### Merged / Rebased Changes (PRs `#11`–`#15`, `#18`)
 - **`testing/zcull/*` (from PR `#11`)**:
@@ -26,7 +26,7 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
   - `0041-nouveau-nvk-gate-literal-cbuf-reservation.patch`: gates `nir_has_promotable_literals()` cbuf slot reservation to `cls_eng3d >= MAXWELL_A`.
   - `0042-nouveau-nvk-gate-fermi-compute-invalidation.patch`: rebased onto `0033`; emits `NV90C0 INVALIDATE_SHADER_CACHES_NO_WFI` only when `shader_changed || emitted_cbuf`.
 - **Verification on `GF106` (`NVC3`)**:
-  - Full `0001`–`0042` queue verified `patch -Np1 --fuzz=0` on pristine `mesa-26.3.2` and built cleanly (`libvulkan_nouveau.so`).
+  - Full `0001`–`0042` queue verified `patch -Np1 --fuzz=0` on pristine `mesa-26.3.2` and packaged cleanly via `makepkg -Cf` (`vulkan-nouveau-aliveos-1:26.3.2-3-x86_64.pkg.tar.zst`).
   - `vk_smoke`: `20/20` `PASS`, `1` skipped (`compute_fp16_ssbo`) — `ALL SMOKE TESTS PASSED`.
   - `bench_compute_dispatch 10000`: `PASS` (`0001`–`0041`: `43,308.2` / `40,038.5 disp/s`; with `0042`: `46,120.0` / `39,039.6 disp/s`, `97.4%`/`98.1%` busy).
   - `bench_count 2000 1 1 1` (fresh pools): `PASS 2000/2000`.
