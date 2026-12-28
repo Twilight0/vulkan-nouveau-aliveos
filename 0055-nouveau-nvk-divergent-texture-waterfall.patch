@@ -1,0 +1,200 @@
+# NVK: support divergent (per-lane) texture descriptor indices
+# on pre-Volta hardware (0053).
+#
+# On Maxwell-class hardware the bindless TEX/TXQ handle register
+# must be warp-uniform: a texture or sampler descriptor array
+# indexed with a divergent (per-lane) index makes every lane's
+# texture operation return zero, even though the descriptor
+# loads themselves are correct per lane (verified on GM108:
+# uniformized handles work, static handles with a dynamic
+# in-shader select work, divergent handles return 0 for TXQ
+# and TLD alike).
+#
+# This waterfalls divergent texture/sampler descriptor indices
+# in the bindless tex lowering, mirroring the existing Fermi
+# bound-texture waterfall: for each array element (up to 32)
+# the texture operation is executed once with a static
+# (uniform) handle under an idx==i branch and the results are
+# merged with if-phis.  Arrays larger than the cap keep the
+# previous behaviour.
+#
+# Divergent descriptor loads in general additionally bypass
+# the mapped-cbuf LDC path (whose register offset must also be
+# warp-uniform) and use a plain global load from the descriptor
+# set buffer, avoiding the .constant cache path.
+#
+# Verified on GM108: compute shader with a per-lane texture
+# array index (textureSize + texelFetch) now returns the
+# correct per-lane texture dimensions and texels; full smoke
+# suite passes.
+#
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -791,7 +791,16 @@
+       };
+       int cbuf_idx = get_mapped_cbuf_idx(&cbuf_key, ctx);
+ 
+-      if (cbuf_idx >= 0 && max_desc_ubo_offset <= NVK_MAX_CBUF_SIZE) {
++      /* LDC's register offset must be warp-uniform on pre-Volta
++       * hardware: a divergent descriptor index (e.g. per-lane
++       * texture selection) reads garbage through the constant
++       * cache path.  Load the descriptor from the set buffer in
++       * global memory instead, mirroring the unmapped-cbuf path. */
++      bool divergent = ctx->dev_info->cls_eng3d < VOLTA_A &&
++                        index->divergent;
++
++      if (cbuf_idx >= 0 && max_desc_ubo_offset <= NVK_MAX_CBUF_SIZE &&
++          !divergent) {
+          return nir_ldc_nv(b, num_components, bit_size,
+                            nir_imm_int(b, cbuf_idx),
+                            desc_ubo_offset,
+@@ -799,6 +808,17 @@
+                            .align_offset = desc_align_offset);
+       } else {
+          nir_def *set_addr = load_descriptor_set_addr(b, set, ctx);
++         if (divergent) {
++            /* Plain global load: the .constant path reads through
++             * the constant cache, which requires warp-uniform
++             * addresses on pre-Volta and returns garbage for
++             * divergent descriptor indices. */
++            nir_def *addr = nir_iadd(b, set_addr,
++                                    nir_u2u64(b, desc_ubo_offset));
++            return nir_load_global(b, num_components, bit_size, addr,
++                                   .align_mul = desc_align_mul,
++                                   .align_offset = desc_align_offset);
++         }
+          return nir_load_global_constant_offset(b, num_components, bit_size,
+                                                 set_addr, desc_ubo_offset,
+                                                 .align_mul = desc_align_mul,
+@@ -1554,6 +1574,25 @@
+    nir_def_replace(&tex->def, res);
+ }
+ 
++static nir_tex_instr *
++clone_tex_with_handle(nir_builder *b, nir_tex_instr *tex, nir_def *handle)
++{
++   nir_tex_instr *clone = nir_tex_instr_create(b->shader, 0);
++   nir_tex_src *save_src = clone->src;
++   memcpy(&clone->sampler_dim, &tex->sampler_dim,
++          sizeof(*clone) - offsetof(nir_tex_instr, sampler_dim));
++   clone->src = save_src;
++   clone->num_srcs = 0;
++   nir_def_init(&clone->instr, &clone->def, tex->def.num_components,
++                tex->def.bit_size);
++   for (unsigned i = 0; i < tex->num_srcs; i++) {
++      nir_def *src_def = tex->src[i].src_type == nir_tex_src_texture_handle ?
++                         handle : tex->src[i].src.ssa;
++      nir_tex_instr_add_src(clone, tex->src[i].src_type, src_def);
++   }
++   return clone;
++}
++
+ static bool
+ lower_tex(nir_builder *b, nir_tex_instr *tex,
+           const struct lower_descriptors_ctx *ctx)
+@@ -1724,6 +1763,105 @@
+ 
+    nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, combined_handle);
+ 
++   /* On pre-Volta hardware the bindless TEX/TXQ handle register must be
++    * warp-uniform across the warp: a per-lane texture/sampler descriptor
++    * index makes every lane's texture operation return zero.  Waterfall
++    * over the descriptor array elements, executing the texture operation
++    * once per element with a static (uniform) handle and selecting the
++    * result by the dynamic index, mirroring emit_fermi_tex_waterfall()
++    * for the bound-texture path. */
++   if (ctx->dev_info->cls_eng3d < VOLTA_A) {
++      uint32_t tex_set, tex_binding;
++      nir_def *tex_index;
++      get_resource_deref_binding(b, texture, &tex_set, &tex_binding,
++                                 &tex_index);
++      const struct nvk_descriptor_set_binding_layout *tex_layout =
++         get_binding_layout(tex_set, tex_binding, ctx);
++      const bool tex_const = nir_src_is_const(nir_src_for_ssa(tex_index));
++      const bool tex_dyn = !tex_const && tex_index->divergent;
++
++      bool need_samp = nir_tex_instr_need_sampler(tex);
++      bool same_samp = need_samp && (sampler == NULL || sampler == texture);
++      uint32_t samp_set = 0, samp_binding = 0;
++      nir_def *samp_index = NULL;
++      const struct nvk_descriptor_set_binding_layout *samp_layout = NULL;
++      bool samp_const = true, samp_dyn = false;
++      if (need_samp && !same_samp) {
++         get_resource_deref_binding(b, sampler, &samp_set, &samp_binding,
++                                    &samp_index);
++         samp_layout = get_binding_layout(samp_set, samp_binding, ctx);
++         samp_const = nir_src_is_const(nir_src_for_ssa(samp_index));
++         samp_dyn = !samp_const && samp_index->divergent;
++      }
++
++      bool ok = (tex_dyn && (!need_samp || same_samp || samp_const ||
++                             (samp_index == tex_index &&
++                              samp_layout->array_size == tex_layout->array_size))) ||
++                (tex_const && samp_dyn);
++      uint32_t count = tex_dyn ? tex_layout->array_size
++                               : (samp_layout ? samp_layout->array_size : 0);
++      if (ok && count > 1 && count <= 32) {
++         nir_def *dyn_idx = tex_dyn ? tex_index : samp_index;
++         nir_def *results[32];
++
++         for (uint32_t i = 0; i < count - 1; i++) {
++            nir_push_if(b, nir_ieq_imm(b, dyn_idx, i));
++
++            nir_def *ti = tex_const ? tex_index :
++                           (tex_dyn ? nir_imm_int(b, i) : tex_index);
++            nir_def *td = load_descriptor(b, 1, 32, tex_set, tex_binding,
++                                          ti, plane_offset_B, ctx);
++            nir_def *combined = td;
++            if (need_samp && !same_samp) {
++               nir_def *si = samp_const ? samp_index :
++                             (samp_dyn && samp_index != tex_index ?
++                              nir_imm_int(b, i) : samp_index);
++               nir_def *sd = load_descriptor(b, 1, 32, samp_set, samp_binding,
++                                             si, plane_offset_B, ctx);
++               combined = nir_ior(b,
++                                  nir_iand_imm(b, td, NVK_IMAGE_DESCRIPTOR_IMAGE_INDEX_MASK),
++                                  nir_iand_imm(b, sd, NVK_IMAGE_DESCRIPTOR_SAMPLER_INDEX_MASK));
++            }
++
++            nir_tex_instr *clone = clone_tex_with_handle(b, tex, combined);
++            nir_builder_instr_insert(b, &clone->instr);
++            results[i] = &clone->def;
++            nir_push_else(b, NULL);
++         }
++
++         {
++            uint32_t i = count - 1;
++            nir_def *ti = tex_const ? tex_index :
++                           (tex_dyn ? nir_imm_int(b, i) : tex_index);
++            nir_def *td = load_descriptor(b, 1, 32, tex_set, tex_binding,
++                                          ti, plane_offset_B, ctx);
++            nir_def *combined = td;
++            if (need_samp && !same_samp) {
++               nir_def *si = samp_const ? samp_index :
++                             (samp_dyn && samp_index != tex_index ?
++                              nir_imm_int(b, i) : samp_index);
++               nir_def *sd = load_descriptor(b, 1, 32, samp_set, samp_binding,
++                                             si, plane_offset_B, ctx);
++               combined = nir_ior(b,
++                                  nir_iand_imm(b, td, NVK_IMAGE_DESCRIPTOR_IMAGE_INDEX_MASK),
++                                  nir_iand_imm(b, sd, NVK_IMAGE_DESCRIPTOR_SAMPLER_INDEX_MASK));
++            }
++
++            nir_tex_instr *clone = clone_tex_with_handle(b, tex, combined);
++            nir_builder_instr_insert(b, &clone->instr);
++            nir_def *res = &clone->def;
++
++            for (int j = (int)count - 2; j >= 0; j--) {
++               nir_pop_if(b, NULL);
++               res = nir_if_phi(b, results[j], res);
++            }
++
++            nir_def_replace(&tex->def, res);
++         }
++         return true;
++      }
++   }
++
+    return true;
+ }
+ 
