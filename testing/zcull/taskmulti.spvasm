@@ -1,0 +1,59 @@
+; Task shader for the multi-launch case: each task workgroup
+; stores payload = 77 + 22 * gl_WorkGroupID.x (77 or 99) and
+; emits two mesh workgroups.  Distinct payloads per launch
+; prove per-launch payload slots in the GS emulation.
+; SPIR-V
+; Version: 1.5
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 25
+; Schema: 0
+               OpCapability MeshShadingEXT
+               OpExtension "SPV_EXT_mesh_shader"
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint TaskEXT %main "main" %gl_LocalInvocationID %outPayload %wgid
+               OpExecutionMode %main LocalSize 4 1 1
+               OpSource GLSL 450
+               OpSourceExtension "GL_EXT_mesh_shader"
+               OpName %main "main"
+               OpName %gl_LocalInvocationID "gl_LocalInvocationID"
+               OpName %outPayload "outPayload"
+               OpDecorate %gl_LocalInvocationID BuiltIn LocalInvocationId
+               OpDecorate %wgid BuiltIn WorkgroupId
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_LocalInvocationID = OpVariable %_ptr_Input_v3uint Input
+%ptrInputv3uint = OpTypePointer Input %v3uint
+       %wgid = OpVariable %ptrInputv3uint Input
+     %uint_0 = OpConstant %uint 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+       %bool = OpTypeBool
+%_ptr_Workgroup_uint = OpTypePointer TaskPayloadWorkgroupEXT %uint
+ %outPayload = OpVariable %_ptr_Workgroup_uint TaskPayloadWorkgroupEXT
+      %uint_22 = OpConstant %uint 22
+    %uint_77 = OpConstant %uint 77
+     %uint_2 = OpConstant %uint 2
+     %uint_1 = OpConstant %uint 1
+     %uint_4 = OpConstant %uint 4
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_4 %uint_1 %uint_1
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+         %12 = OpAccessChain %_ptr_Input_uint %gl_LocalInvocationID %uint_0
+         %13 = OpLoad %uint %12
+         %15 = OpIEqual %bool %13 %uint_0
+               OpSelectionMerge %17 None
+               OpBranchConditional %15 %16 %17
+         %16 = OpLabel
+        %28 = OpLoad %v3uint %wgid
+         %29 = OpCompositeExtract %uint %28 0
+         %31 = OpIMul %uint %29 %uint_22
+         %30 = OpIAdd %uint %31 %uint_77
+               OpStore %outPayload %30
+               OpEmitMeshTasksEXT %uint_2 %uint_1 %uint_1 %outPayload
+         %17 = OpLabel
+               OpReturn
+               OpFunctionEnd

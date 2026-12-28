@@ -1,0 +1,57 @@
+; Task shader exercising native subgroup ops in the
+; task-as-compute dispatch: 4 threads reduce tid+1 across the
+; workgroup (sum 10) and lane 0 stores payload=42 only when the
+; reduction matches, then emits one mesh workgroup.  The payload
+; mesh shader only raises the triangle for payload 42, so a pass
+; proves the subgroup op executed natively in the task shader.
+; Hand-written because the system glslang segfaults on mesh shaders.
+               OpCapability MeshShadingEXT
+               OpCapability GroupNonUniform
+               OpCapability GroupNonUniformArithmetic
+               OpExtension "SPV_EXT_mesh_shader"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint TaskEXT %main "main" %gl_LocalInvocationID %outPayload
+               OpExecutionMode %main LocalSize 4 1 1
+               OpSource GLSL 450
+               OpSourceExtension "GL_EXT_mesh_shader"
+               OpName %main "main"
+               OpName %gl_LocalInvocationID "gl_LocalInvocationID"
+               OpName %outPayload "outPayload"
+               OpDecorate %gl_LocalInvocationID BuiltIn LocalInvocationId
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_LocalInvocationID = OpVariable %_ptr_Input_v3uint Input
+     %uint_0 = OpConstant %uint 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+       %bool = OpTypeBool
+%_ptr_Workgroup_uint = OpTypePointer TaskPayloadWorkgroupEXT %uint
+ %outPayload = OpVariable %_ptr_Workgroup_uint TaskPayloadWorkgroupEXT
+    %uint_42 = OpConstant %uint 42
+     %uint_7 = OpConstant %uint 7
+     %uint_1 = OpConstant %uint 1
+     %uint_3 = OpConstant %uint 3
+    %uint_10 = OpConstant %uint 10
+     %uint_4 = OpConstant %uint 4
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_4 %uint_1 %uint_1
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+         %12 = OpAccessChain %_ptr_Input_uint %gl_LocalInvocationID %uint_0
+         %13 = OpLoad %uint %12
+         %15 = OpIEqual %bool %13 %uint_0
+         %t1 = OpIAdd %uint %13 %uint_1
+        %sum = OpGroupNonUniformIAdd %uint %uint_3 Reduce %t1
+      %sumok = OpIEqual %bool %sum %uint_10
+       %both = OpLogicalAnd %bool %sumok %15
+         %pl = OpSelect %uint %both %uint_42 %uint_7
+               OpSelectionMerge %17 None
+               OpBranchConditional %15 %16 %17
+         %16 = OpLabel
+               OpStore %outPayload %pl
+               OpEmitMeshTasksEXT %uint_1 %uint_1 %uint_1 %outPayload
+         %17 = OpLabel
+               OpReturn
+               OpFunctionEnd
