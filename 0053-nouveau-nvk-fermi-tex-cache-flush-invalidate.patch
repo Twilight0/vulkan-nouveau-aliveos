@@ -141,16 +141,7 @@
     if (NAK_CAN_PRINTF)
 --- a/src/nouveau/vulkan/nvk_cmd_draw.c
 +++ b/src/nouveau/vulkan/nvk_cmd_draw.c
-@@ -3,6 +3,8 @@
-  * SPDX-License-Identifier: MIT
-  */
- #include "nvk_buffer.h"
-+
-+#include <time.h>
- #include "nvk_entrypoints.h"
- #include "nvk_cmd_buffer.h"
- #include "nvk_device.h"
-@@ -4530,6 +4532,29 @@
+@@ -4530,6 +4530,29 @@
  
     struct nvk_descriptor_state *desc = &cmd->state.gfx.descriptors;
  
@@ -180,40 +171,11 @@
     for (mesa_shader_stage stage = 0; stage < MESA_SHADER_MESH_STAGES; stage++) {
        const struct nvk_shader *shader = cmd->state.gfx.shaders[stage];
        if (shader == NULL)
-@@ -4558,9 +4583,20 @@
-    }
- }
- 
-+uint64_t nvk_frame_stats_flushes;
-+uint64_t nvk_frame_stats_flush_us;
-+
- static void
- nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
- {
-+   const struct nvk_physical_device *pdev =
-+      nvk_device_physical(nvk_cmd_buffer_device(cmd));
-+   const bool frame_stats = pdev->debug_flags & NVK_DEBUG_FRAME_STATS;
-+   struct timespec ts0, ts1;
-+
-+   if (frame_stats)
-+      clock_gettime(CLOCK_MONOTONIC, &ts0);
-+
-    /* Graphics flushes may rebind shared constant-buffer state on
-     * Fermi; drop the compute CB binding cache. */
-    cmd->state.cs.fermi_cb_cache_valid = false;
-@@ -4576,6 +4612,15 @@
+@@ -4576,6 +4599,7 @@
  
     if (NAK_CAN_PRINTF)
        nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
 +
-+   if (frame_stats) {
-+      clock_gettime(CLOCK_MONOTONIC, &ts1);
-+      int64_t us64 = ((int64_t)ts1.tv_sec - (int64_t)ts0.tv_sec) * 1000000 +
-+                       ((int64_t)ts1.tv_nsec - (int64_t)ts0.tv_nsec) / 1000;
-+      uint64_t us = us64 > 0 ? (uint64_t)us64 : 0;
-+      __atomic_add_fetch(&nvk_frame_stats_flushes, 1, __ATOMIC_RELAXED);
-+      __atomic_add_fetch(&nvk_frame_stats_flush_us, us, __ATOMIC_RELAXED);
-+   }
  }
  
  void
