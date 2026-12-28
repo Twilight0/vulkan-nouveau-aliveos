@@ -1,0 +1,978 @@
+# NVK: emulate fragment-shader barycentrics on pre-Turing (0052, incl. at_sample).
+#
+# Maxwell has no barycentric attribute slots: flipping the
+# VK_KHR_fragment_shader_barycentric gate alone compiles but
+# the SPH setup is invalid (zero fragments), so the feature
+# stayed Turing-only.  This adds GS-based emulation in the
+# existing vs-layer/conservative-raster GS injection
+# (vk_graphics_pipeline_emulate_vs_layer):
+#
+# The injected GS (which sees all three corners) writes the
+# corners' NDC positions and clip w's as flat varyings, the
+# per-vertex NDC position as a noperspective varying, and -
+# for interpolated inputs - each input's three per-vertex
+# values as flat varyings.  The FS barycentric intrinsics
+# (load_barycentric_coord_*, load_interpolated_input and
+# interp_deref_at_centroid/at_offset/at_vertex/at_sample)
+# are rewritten to a 2x2 barycentric solve in NDC space:
+# pixel-centre and at-offset/at-sample positions are
+# reconstructed from the noperspective varying's
+# (per-triangle constant) derivatives and sample positions
+# (at_sample uses NAK's CB sample-position table via a new
+# load_sample_pos_from_id lowering).
+#
+# nir_opt_varyings_bulk packs unused varying components;
+# the corner/interpolated varyings are fully consumed by
+# the rewrite's arithmetic, and GS/FS packing stays
+# consistent (verified by the tests below).
+#
+# Verified on GM108 with hand-built SPIR-V tests (static
+# viewports): gl_BaryCoordNoPerspEXT and
+# interpolateAtSample(gl_BaryCoordNoPerspEXT, 0) at pixel
+# centre, gl_BaryCoordEXT with per-vertex w (1,2,4),
+# interpolateAtOffset/interpolateAtCentroid/
+# interpolateAtSample on a varying all match analytic
+# values; full mesh suite, conservative raster, compute
+# derivatives and smoke tests still pass, journal clean.
+#
+#
+# Performance (2026-12-27 review): precompiled FS shaders cache a
+# has_barycentric flag (serialized in the precomp blob).  Pipelines
+# whose FS has no barycentric/interpolated-input intrinsics skip FS
+# NIR deserialization, cloning and the bary scan entirely; the scan is
+# read-only so the shader is cloned only after a positive match.
+--- a/src/nouveau/compiler/nak_nir_lower_fs_inputs.c
++++ b/src/nouveau/compiler/nak_nir_lower_fs_inputs.c
+@@ -374,6 +374,10 @@
+       res = load_sample_pos_at(b, nir_load_sample_id(b), nak);
+       break;
+ 
++   case nir_intrinsic_load_sample_pos_from_id:
++      res = load_sample_pos_at(b, intrin->src[0].ssa, nak);
++      break;
++
+    case nir_intrinsic_load_input_vertex: {
+       const uint16_t addr = fs_input_intrin_addr(intrin, ctx->nak);
+       unsigned vertex_id = nir_src_as_uint(intrin->src[0]);
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c
+@@ -53,6 +53,7 @@
+    dev->meta.use_gs_for_layer = pdev->info.cls_eng3d < MAXWELL_B;
+    dev->vk.emulate_vs_layer_with_gs = pdev->info.cls_eng3d < MAXWELL_B;
+    dev->vk.emulate_conservative_raster_with_gs = pdev->info.cls_eng3d < MAXWELL_B;
++   dev->vk.emulate_barycentric_with_gs = pdev->info.cls_eng3d < TURING_A;
+    dev->vk.emulate_mesh_with_gs =
+       pdev->info.cls_eng3d >= MAXWELL_A && pdev->info.cls_eng3d < TURING_A;
+    dev->meta.use_rect_list_pipeline = true;
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -143,7 +143,7 @@
+       .KHR_external_semaphore = true,
+       .KHR_external_semaphore_fd = true,
+       .KHR_format_feature_flags2 = true,
+-      .KHR_fragment_shader_barycentric = info->cls_eng3d >= TURING_A,
++      .KHR_fragment_shader_barycentric = info->cls_eng3d >= MAXWELL_A,
+       .KHR_fragment_shading_rate = info->cls_eng3d >= TURING_A,
+       .KHR_get_memory_requirements2 = true,
+       .KHR_global_priority = true,
+@@ -519,7 +519,7 @@
+       .deviceAddressCommands = true,
+ 
+       /* VK_KHR_fragment_shader_barycentric */
+-      .fragmentShaderBarycentric = info->cls_eng3d >= TURING_A,
++      .fragmentShaderBarycentric = info->cls_eng3d >= MAXWELL_A,
+ 
+       /* VK_KHR_fragment_shading_rate */
+       .pipelineFragmentShadingRate = info->cls_eng3d >= TURING_A,
+--- a/src/vulkan/runtime/vk_device.h
++++ b/src/vulkan/runtime/vk_device.h
+@@ -154,6 +154,12 @@
+     * rasterizer has no conservative support (pre-Maxwell-B NVK). */
+    bool emulate_conservative_raster_with_gs;
+ 
++   /** Emulate fragment shader barycentrics with an injected
++    * geometry shader (flat corner-position varyings plus an FS
++    * barycentric solve).  Set by drivers whose hardware has no
++    * barycentric attribute slots (pre-Turing NVK). */
++   bool emulate_barycentric_with_gs;
++
+    /** Emulate mesh shaders with an injected geometry shader (the
+     * mesh stage is rewritten to a GS that executes the mesh body
+     * serially per workgroup and emits its primitives).  Set by
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -668,9 +668,47 @@
+    uint32_t embedded_sampler_count;
+    struct vk_sampler_state *embedded_samplers;
+ 
++   /* Fragment shader uses barycentric/interpolated-input intrinsics
++    * (pre-Turing barycentric emulation candidate). */
++   bool has_barycentric;
++
+    struct blob nir_blob;
+ };
+ 
++static bool
++nir_has_barycentric(nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT)
++      return false;
++
++   nir_foreach_function(func, nir) {
++      if (!func->impl)
++         continue;
++      nir_foreach_block(blk, func->impl) {
++         nir_foreach_instr(instr, blk) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
++            case nir_intrinsic_load_barycentric_coord_pixel:
++            case nir_intrinsic_load_barycentric_coord_centroid:
++            case nir_intrinsic_load_barycentric_coord_sample:
++            case nir_intrinsic_load_barycentric_coord_at_sample:
++            case nir_intrinsic_load_barycentric_coord_at_offset:
++            case nir_intrinsic_load_interpolated_input:
++            case nir_intrinsic_interp_deref_at_centroid:
++            case nir_intrinsic_interp_deref_at_sample:
++            case nir_intrinsic_interp_deref_at_offset:
++            case nir_intrinsic_interp_deref_at_vertex:
++               return true;
++            default:
++               break;
++            }
++         }
++      }
++   }
++   return false;
++}
++
+ static struct vk_pipeline_precomp_shader *
+ vk_pipeline_precomp_shader_ref(struct vk_pipeline_precomp_shader *shader)
+ {
+@@ -728,6 +766,7 @@
+ 
+    shader->stage = nir->info.stage;
+    shader->rs = *rs;
++   shader->has_barycentric = nir_has_barycentric(nir);
+ 
+    vk_pipeline_gather_nir_tess_info(nir, &shader->tess);
+ 
+@@ -760,6 +799,7 @@
+    blob_write_bytes(blob, shader->embedded_samplers,
+                     shader->embedded_sampler_count *
+                     sizeof(*shader->embedded_samplers));
++   blob_write_uint32(blob, shader->has_barycentric);
+    blob_write_uint64(blob, shader->nir_blob.size);
+    blob_write_bytes(blob, shader->nir_blob.data, shader->nir_blob.size);
+ 
+@@ -782,6 +822,7 @@
+    const uint32_t embedded_sampler_count = blob_read_uint32(blob);
+    const struct vk_sampler_state *embedded_samplers =
+       blob_read_bytes(blob, embedded_sampler_count * sizeof(*embedded_samplers));
++   const bool has_barycentric = blob_read_uint32(blob) != 0;
+ 
+    uint64_t nir_size = blob_read_uint64(blob);
+    if (blob->overrun || nir_size > SIZE_MAX)
+@@ -810,6 +851,7 @@
+    shader->stage = stage;
+    shader->rs = rs;
+    shader->tess = tess;
++   shader->has_barycentric = has_barycentric;
+ 
+    shader->embedded_sampler_count = embedded_sampler_count;
+    shader->embedded_samplers = samplers;
+@@ -2090,6 +2132,463 @@
+    }
+ }
+ 
++/* Fragment-shader barycentric emulation for hardware without
++ * barycentric attribute slots (pre-Turing NVK): an injected GS
++ * writes the triangle corners' NDC positions (and clip w's) as
++ * flat varyings plus a noperspective varying carrying each
++ * vertex's NDC position; the FS then solves the barycentric
++ * system per fragment instead of reading the (nonexistent)
++ * hardware barycentric attributes.  See
++ * vk_graphics_pipeline_emulate_vs_layer. */
++struct bary_interp_input {
++   unsigned location;
++   unsigned component;
++   unsigned num_components;
++   unsigned bit_size;
++   unsigned interp_mode; /* nir_intrinsic_interp_mode of the load */
++   nir_variable *fs_vars[3]; /* per-primitive flat inputs (FS side) */
++   nir_variable *orig_var; /* FS var for interp_deref entries (flat interp) */
++   int pair_idx; /* index into the VS-output snapshot, or -1 */
++};
++
++struct bary_fs_ctx {
++   nir_variable *corner_vars[3]; /* vec4 flat: (ndc.x, ndc.y, clip_w, 0) */
++   nir_variable *pos_var; /* vec2 noperspective NDC position */
++   struct bary_interp_input *inputs;
++   unsigned input_count;
++};
++
++/* The 2x2 barycentric solve in NDC space: given the fragment's
++ * NDC position p (screen-linear, from the noperspective
++ * varying), return the no-perspective barycentric weights. */
++static nir_def *
++bary_solve(nir_builder *b, struct bary_fs_ctx *ctx, nir_def *p)
++{
++   nir_def *corner[3];
++   for (unsigned i = 0; i < 3; i++)
++      corner[i] = nir_load_var(b, ctx->corner_vars[i]);
++
++   nir_def *ax = nir_channel(b, corner[0], 0), *ay = nir_channel(b, corner[0], 1);
++   nir_def *v0x = nir_fsub(b, nir_channel(b, corner[1], 0), ax);
++   nir_def *v0y = nir_fsub(b, nir_channel(b, corner[1], 1), ay);
++   nir_def *v1x = nir_fsub(b, nir_channel(b, corner[2], 0), ax);
++   nir_def *v1y = nir_fsub(b, nir_channel(b, corner[2], 1), ay);
++   nir_def *v2x = nir_fsub(b, nir_channel(b, p, 0), ax);
++   nir_def *v2y = nir_fsub(b, nir_channel(b, p, 1), ay);
++
++   nir_def *det = nir_fsub(b, nir_fmul(b, v0x, v1y), nir_fmul(b, v0y, v1x));
++   nir_def *l1 = nir_fdiv(b,
++      nir_fsub(b, nir_fmul(b, v2x, v1y), nir_fmul(b, v2y, v1x)), det);
++   nir_def *l2 = nir_fdiv(b,
++      nir_fsub(b, nir_fmul(b, v0x, v2y), nir_fmul(b, v0y, v2x)), det);
++   nir_def *l0 = nir_fsub(b, nir_fsub(b, nir_imm_float(b, 1.0f), l1), l2);
++
++   nir_def *valid = nir_ior(b, nir_flt(b, det, nir_imm_float(b, 0.0f)),
++                            nir_flt(b, nir_imm_float(b, 0.0f), det));
++   l0 = nir_bcsel(b, valid, l0, nir_imm_float(b, 1.0f));
++   l1 = nir_bcsel(b, valid, l1, nir_imm_float(b, 0.0f));
++   l2 = nir_bcsel(b, valid, l2, nir_imm_float(b, 0.0f));
++
++   return nir_vec3(b, l0, l1, l2);
++}
++
++/* Perspective-correct weights from no-perspective weights and
++ * the corners' clip w's (corner var component 2). */
++static nir_def *
++bary_perspective(nir_builder *b, struct bary_fs_ctx *ctx, nir_def *lambda)
++{
++   nir_def *t[3], *sum;
++   for (unsigned i = 0; i < 3; i++) {
++      nir_def *w = nir_channel(b, nir_load_var(b, ctx->corner_vars[i]), 2);
++      t[i] = nir_fdiv(b, nir_channel(b, lambda, i), w);
++   }
++   sum = nir_fadd(b, nir_fadd(b, t[0], t[1]), t[2]);
++   return nir_vec3(b, nir_fdiv(b, t[0], sum), nir_fdiv(b, t[1], sum),
++                   nir_fdiv(b, t[2], sum));
++}
++
++enum bary_variant {
++   BARY_VARIANT_PIXEL,
++   BARY_VARIANT_CENTROID,
++   BARY_VARIANT_SAMPLE,
++   BARY_VARIANT_AT_OFFSET,
++   BARY_VARIANT_AT_SAMPLE,
++};
++
++/* No-perspective barycentric weights at the position selected
++ * by a barycentric variant (pixel/centroid/sample/at_offset;
++ * at_sample is rejected by the scan).  The noperspective
++ * varying is evaluated at the shading sample, so pixel-centre
++ * and offset positions are reconstructed with its (constant
++ * per-triangle) derivatives and the current sample position. */
++static nir_def *
++bary_lambda_at(nir_builder *b, struct bary_fs_ctx *ctx,
++               enum bary_variant variant, nir_def *offset)
++{
++   nir_def *p = nir_load_var(b, ctx->pos_var);
++
++   if (variant == BARY_VARIANT_CENTROID || variant == BARY_VARIANT_SAMPLE)
++      return bary_solve(b, ctx, p);
++
++   nir_def *spos = nir_load_sample_pos(b);
++   nir_def *dx = nir_ddx(b, p);
++   nir_def *dy = nir_ddy(b, p);
++   nir_def *cx = nir_fsub(b, nir_imm_float(b, 0.5f), nir_channel(b, spos, 0));
++   nir_def *cy = nir_fsub(b, nir_imm_float(b, 0.5f), nir_channel(b, spos, 1));
++
++   nir_def *px = nir_fadd(b, nir_fadd(b, nir_channel(b, p, 0),
++                                      nir_fmul(b, cx, nir_channel(b, dx, 0))),
++                          nir_fmul(b, cy, nir_channel(b, dy, 0)));
++   nir_def *py = nir_fadd(b, nir_fadd(b, nir_channel(b, p, 1),
++                                      nir_fmul(b, cx, nir_channel(b, dx, 1))),
++                          nir_fmul(b, cy, nir_channel(b, dy, 1)));
++
++   if (variant == BARY_VARIANT_AT_OFFSET) {
++      px = nir_fadd(b, px, nir_fmul(b, nir_channel(b, offset, 0),
++                                    nir_channel(b, dx, 0)));
++      py = nir_fadd(b, py, nir_fmul(b, nir_channel(b, offset, 1),
++                                    nir_channel(b, dy, 1)));
++   } else if (variant == BARY_VARIANT_AT_SAMPLE) {
++      /* offset is a sample id: reconstruct that sample's
++       * position (same CB table NAK uses for its own
++       * barycentric-at-sample lowering) and step from the
++       * pixel centre by the derivative. */
++      nir_def *spos_id = nir_load_sample_pos_from_id(b, 32, offset);
++      nir_def *ox = nir_fsub(b, nir_channel(b, spos_id, 0),
++                             nir_imm_float(b, 0.5f));
++      nir_def *oy = nir_fsub(b, nir_channel(b, spos_id, 1),
++                             nir_imm_float(b, 0.5f));
++      px = nir_fadd(b, px, nir_fmul(b, ox, nir_channel(b, dx, 0)));
++      py = nir_fadd(b, py, nir_fmul(b, oy, nir_channel(b, dy, 1)));
++   }
++
++   return bary_solve(b, ctx, nir_vec2(b, px, py));
++}
++
++static enum bary_variant
++bary_variant_of(nir_intrinsic_op intrinsic, nir_def **offset_out,
++                nir_def *src0)
++{
++   *offset_out = NULL;
++   switch (intrinsic) {
++   case nir_intrinsic_load_barycentric_coord_centroid:
++   case nir_intrinsic_load_barycentric_centroid:
++      return BARY_VARIANT_CENTROID;
++   case nir_intrinsic_load_barycentric_coord_sample:
++   case nir_intrinsic_load_barycentric_sample:
++      return BARY_VARIANT_SAMPLE;
++   case nir_intrinsic_load_barycentric_coord_at_offset:
++   case nir_intrinsic_load_barycentric_at_offset:
++      *offset_out = src0;
++      return BARY_VARIANT_AT_OFFSET;
++   case nir_intrinsic_load_barycentric_coord_at_sample:
++   case nir_intrinsic_load_barycentric_at_sample:
++      *offset_out = src0;
++      return BARY_VARIANT_AT_SAMPLE;
++   default:
++      return BARY_VARIANT_PIXEL;
++   }
++}
++
++static bool
++bary_is_coord_intrinsic(nir_intrinsic_op intrinsic)
++{
++   switch (intrinsic) {
++   case nir_intrinsic_load_barycentric_coord_pixel:
++   case nir_intrinsic_load_barycentric_coord_centroid:
++   case nir_intrinsic_load_barycentric_coord_sample:
++   case nir_intrinsic_load_barycentric_coord_at_sample:
++   case nir_intrinsic_load_barycentric_coord_at_offset:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++bary_is_plain_intrinsic(nir_intrinsic_op intrinsic)
++{
++   switch (intrinsic) {
++   case nir_intrinsic_load_barycentric_pixel:
++   case nir_intrinsic_load_barycentric_centroid:
++   case nir_intrinsic_load_barycentric_sample:
++   case nir_intrinsic_load_barycentric_at_sample:
++   case nir_intrinsic_load_barycentric_at_offset:
++      return true;
++   default:
++      return false;
++   }
++}
++
++/* Scan the FS for barycentric intrinsics.  Returns false when
++ * the pipeline uses a variant this emulation does not cover
++ * (at_sample, dynamic io offsets, non-float interpolated
++ * inputs): the caller then leaves the pipeline untransformed.
++ * On success *needs_bary is set when any barycentric intrinsic
++ * is present, and distinct load_interpolated_input inputs are
++ * collected into inputs[] (at most max_inputs). */
++static bool
++bary_scan_fs(nir_shader *fs, struct bary_interp_input *inputs,
++             unsigned max_inputs, unsigned *input_count, bool *needs_bary)
++{
++   *input_count = 0;
++   *needs_bary = false;
++
++   nir_foreach_function(func, fs) {
++      if (!func->impl)
++         continue;
++      nir_foreach_block(blk, func->impl) {
++         nir_foreach_instr(instr, blk) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++
++            if (bary_is_coord_intrinsic(intr->intrinsic)) {
++               *needs_bary = true;
++               continue;
++            }
++
++            if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
++               nir_intrinsic_instr *bary =
++                  nir_src_as_intrinsic(intr->src[0]);
++               if (bary == NULL || !bary_is_plain_intrinsic(bary->intrinsic))
++                  return false;
++               *needs_bary = true;
++               if (intr->def.bit_size != 32)
++                  return false;
++
++               nir_src *off_src = nir_get_io_offset_src(intr);
++               if (off_src == NULL || !nir_src_is_const(*off_src) ||
++                   nir_src_as_uint(*off_src) != 0)
++                  return false;
++
++               const nir_io_semantics sem =
++                  nir_intrinsic_io_semantics(intr);
++               unsigned component = nir_intrinsic_component(intr);
++               if (component + intr->def.num_components > 4)
++                  return false;
++
++               unsigned i;
++               for (i = 0; i < *input_count; i++) {
++                  if (inputs[i].location == sem.location &&
++                      inputs[i].component == component &&
++                      inputs[i].num_components == intr->def.num_components)
++                     break;
++               }
++               if (i == *input_count) {
++                  if (*input_count >= max_inputs)
++                     return false;
++                  inputs[i].location = sem.location;
++                  inputs[i].component = component;
++                  inputs[i].num_components = intr->def.num_components;
++                  inputs[i].bit_size = intr->def.bit_size;
++                  inputs[i].interp_mode = nir_intrinsic_interp_mode(intr);
++                  inputs[i].orig_var = NULL;
++                  inputs[i].pair_idx = -1;
++                  (*input_count)++;
++               }
++               continue;
++            }
++
++            if (intr->intrinsic == nir_intrinsic_interp_deref_at_centroid ||
++                intr->intrinsic == nir_intrinsic_interp_deref_at_sample ||
++                intr->intrinsic == nir_intrinsic_interp_deref_at_offset ||
++                intr->intrinsic == nir_intrinsic_interp_deref_at_vertex) {
++               *needs_bary = true;
++               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++               if (deref == NULL ||
++                   deref->deref_type != nir_deref_type_var)
++                  return false;
++               nir_variable *var = nir_deref_instr_get_variable(deref);
++               if (var->data.mode != nir_var_shader_in ||
++                   var->data.location < VARYING_SLOT_VAR0 ||
++                   intr->def.bit_size != 32 ||
++                   glsl_get_base_type(var->type) != GLSL_TYPE_FLOAT)
++                  return false;
++
++               unsigned i;
++               for (i = 0; i < *input_count; i++) {
++                  if (inputs[i].location == var->data.location &&
++                      inputs[i].component == 0 &&
++                      inputs[i].num_components == intr->def.num_components)
++                     break;
++               }
++               if (i == *input_count) {
++                  if (*input_count >= max_inputs)
++                     return false;
++                  inputs[i].location = var->data.location;
++                  inputs[i].component = 0;
++                  inputs[i].num_components = intr->def.num_components;
++                  inputs[i].bit_size = intr->def.bit_size;
++                  inputs[i].interp_mode = var->data.interpolation;
++                  inputs[i].orig_var = var;
++                  inputs[i].pair_idx = -1;
++                  (*input_count)++;
++               }
++               continue;
++            }
++
++            if (bary_is_plain_intrinsic(intr->intrinsic)) {
++               /* A plain barycentric not consumed by an
++                * interpolated input: not produced by
++                * spirv_to_nir for GLSL builtins, bail. */
++               nir_foreach_use(use, &intr->def) {
++                  if (nir_src_use_instr(use)->type !=
++                      nir_instr_type_intrinsic)
++                     return false;
++                  nir_intrinsic_instr *parent =
++                     nir_instr_as_intrinsic(nir_src_use_instr(use));
++                  if (parent->intrinsic !=
++                      nir_intrinsic_load_interpolated_input)
++                     return false;
++               }
++            }
++         }
++      }
++   }
++   return true;
++}
++
++/* Rewrite the FS clone's barycentric intrinsics to arithmetic
++ * on ctx's corner/pos/interpolated-input varyings. */
++static void
++bary_rewrite_fs(nir_shader *fs, struct bary_fs_ctx *ctx)
++{
++   /* Collect first: rewriting removes instructions. */
++   nir_intrinsic_instr *list[256];
++   nir_function_impl *impls[256];
++   unsigned count = 0;
++   nir_foreach_function(func, fs) {
++      if (!func->impl)
++         continue;
++      nir_foreach_block(blk, func->impl) {
++         nir_foreach_instr(instr, blk) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (bary_is_coord_intrinsic(intr->intrinsic) ||
++                intr->intrinsic == nir_intrinsic_load_interpolated_input ||
++                intr->intrinsic == nir_intrinsic_interp_deref_at_centroid ||
++                intr->intrinsic == nir_intrinsic_interp_deref_at_sample ||
++                intr->intrinsic == nir_intrinsic_interp_deref_at_offset ||
++                intr->intrinsic == nir_intrinsic_interp_deref_at_vertex) {
++               if (count < ARRAY_SIZE(list)) {
++                  impls[count] = func->impl;
++                  list[count++] = intr;
++               }
++            }
++         }
++      }
++   }
++
++   for (unsigned li = 0; li < count; li++) {
++      nir_intrinsic_instr *intr = list[li];
++      nir_builder b = nir_builder_create(impls[li]);
++      b.cursor = nir_before_instr(&intr->instr);
++      nir_def *res;
++
++      if (bary_is_coord_intrinsic(intr->intrinsic)) {
++         nir_def *off = NULL;
++         enum bary_variant variant =
++            bary_variant_of(intr->intrinsic, &off, intr->src[0].ssa);
++         nir_def *lambda = bary_lambda_at(&b, ctx, variant, off);
++         if (nir_intrinsic_interp_mode(intr) != INTERP_MODE_NOPERSPECTIVE)
++            lambda = bary_perspective(&b, ctx, lambda);
++         res = lambda;
++      } else {
++         /* load_interpolated_input and interp_deref_at_* share
++          * the per-vertex flat varying machinery. */
++         struct bary_interp_input *input = NULL;
++         unsigned component = 0;
++         nir_def *lambda = NULL;
++         bool direct = false;
++
++         if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
++            nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
++            const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++            component = nir_intrinsic_component(intr);
++            for (unsigned i = 0; i < ctx->input_count; i++) {
++               if (ctx->inputs[i].location == sem.location &&
++                   ctx->inputs[i].component == component &&
++                   ctx->inputs[i].num_components == intr->def.num_components) {
++                  input = &ctx->inputs[i];
++                  break;
++               }
++            }
++            assert(input != NULL);
++            nir_def *off = NULL;
++            enum bary_variant variant =
++               bary_variant_of(bary->intrinsic, &off, bary->src[0].ssa);
++            lambda = bary_lambda_at(&b, ctx, variant, off);
++            if (nir_intrinsic_interp_mode(intr) !=
++                INTERP_MODE_NOPERSPECTIVE)
++               lambda = bary_perspective(&b, ctx, lambda);
++         } else {
++            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
++            nir_variable *var = nir_deref_instr_get_variable(deref);
++            for (unsigned i = 0; i < ctx->input_count; i++) {
++               if (ctx->inputs[i].location == var->data.location &&
++                   ctx->inputs[i].component == 0 &&
++                   ctx->inputs[i].num_components == intr->def.num_components) {
++                  input = &ctx->inputs[i];
++                  break;
++               }
++            }
++            assert(input != NULL);
++
++            if (var->data.interpolation == INTERP_MODE_FLAT) {
++               res = nir_load_var(&b, var);
++               direct = true;
++            } else if (intr->intrinsic ==
++                       nir_intrinsic_interp_deref_at_vertex) {
++               nir_def *idx = intr->src[1].ssa;
++               nir_def *v0 = nir_load_var(&b, input->fs_vars[0]);
++               nir_def *v1 = nir_load_var(&b, input->fs_vars[1]);
++               nir_def *v2 = nir_load_var(&b, input->fs_vars[2]);
++               res = nir_bcsel(&b, nir_ieq_imm(&b, idx, 0), v0,
++                               nir_bcsel(&b, nir_ieq_imm(&b, idx, 1), v1, v2));
++               direct = true;
++            } else {
++               enum bary_variant variant =
++                  intr->intrinsic == nir_intrinsic_interp_deref_at_offset
++                     ? BARY_VARIANT_AT_OFFSET
++                     : intr->intrinsic == nir_intrinsic_interp_deref_at_sample
++                        ? BARY_VARIANT_AT_SAMPLE
++                        : BARY_VARIANT_CENTROID;
++               lambda = bary_lambda_at(
++                  &b, ctx, variant,
++                  variant == BARY_VARIANT_CENTROID ? NULL
++                                                    : intr->src[1].ssa);
++               if (var->data.interpolation != INTERP_MODE_NOPERSPECTIVE)
++                  lambda = bary_perspective(&b, ctx, lambda);
++            }
++         }
++         assert(direct || lambda != NULL);
++
++         if (!direct) {
++
++         nir_def *comps[4];
++         for (unsigned c = 0; c < intr->def.num_components; c++) {
++            nir_def *acc = nir_imm_float(&b, 0.0f);
++            for (unsigned v = 0; v < 3; v++) {
++               nir_def *val = nir_load_var(&b, input->fs_vars[v]);
++               nir_def *vc = nir_channel(&b, val, component + c);
++               acc = nir_fadd(&b, acc,
++                              nir_fmul(&b, nir_channel(&b, lambda, v), vc));
++            }
++            comps[c] = acc;
++         }
++         res = nir_vec(&b, comps, intr->def.num_components);
++         }
++      }
++
++      if (res->num_components > intr->def.num_components)
++         res = nir_trim_vector(&b, res, intr->def.num_components);
++      nir_def_rewrite_uses(&intr->def, res);
++      nir_instr_remove(&intr->instr);
++   }
++}
++
+ /* Some hardware (pre-Maxwell-B) does not route the vertex shader's
+  * RT_ARRAY_INDEX attribute to the rasterizer, so fragments from a
+  * VS that writes gl_Layer are discarded.  Emulate the VS layer
+@@ -2121,8 +2620,13 @@
+       cons_mode != VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT &&
+       triangle_topology && poly_mode == VK_POLYGON_MODE_FILL;
+ 
+-   if (!emulate_layer && !emulate_cons)
+-      return VK_SUCCESS;
++   struct bary_interp_input bary_inputs[16];
++   unsigned bary_input_count = 0;
++   bool emulate_bary = false;
++   nir_shader *fs_clone = NULL;
++   struct vk_pipeline_stage *fs_stage = NULL;
++   unsigned bary_corner_loc[3] = { 0, 0, 0 };
++   unsigned bary_pos_loc = 0, bary_extra_loc = 0;
+ 
+    unsigned vertices_in;
+    enum mesa_prim input_primitive, output_primitive;
+@@ -2139,6 +2643,9 @@
+       case MESA_SHADER_VERTEX:
+          vs_stage = &compile_info->stages[i];
+          break;
++      case MESA_SHADER_FRAGMENT:
++         fs_stage = &compile_info->stages[i];
++         break;
+       case MESA_SHADER_GEOMETRY:
+       case MESA_SHADER_TESS_CTRL:
+       case MESA_SHADER_TESS_EVAL:
+@@ -2169,7 +2676,39 @@
+       else if (var->data.location == VARYING_SLOT_VIEWPORT)
+          viewport_var = var;
+    }
+-   if (!emulate_cons && layer_var == NULL && viewport_var == NULL) {
++   if (device->emulate_barycentric_with_gs && triangle_topology &&
++       fs_stage != NULL && fs_stage->precomp != NULL &&
++       fs_stage->precomp->has_barycentric) {
++      const struct nir_shader_compiler_options *fs_options =
++         ops->get_nir_options(device->physical, MESA_SHADER_FRAGMENT,
++                              &fs_stage->precomp->rs);
++      nir_shader *fs_nir =
++         vk_pipeline_precomp_shader_get_nir(fs_stage->precomp, fs_options);
++      if (fs_nir != NULL) {
++         /* bary_scan_fs is read-only; clone only after a positive match. */
++         if (bary_scan_fs(fs_nir, bary_inputs, ARRAY_SIZE(bary_inputs),
++                          &bary_input_count, &emulate_bary) &&
++             emulate_bary)
++            fs_clone = nir_shader_clone(NULL, fs_nir);
++         ralloc_free(fs_nir);
++         if (fs_clone == NULL) {
++            emulate_bary = false;
++            bary_input_count = 0;
++            for (unsigned i = 0; i < ARRAY_SIZE(bary_inputs); i++)
++               bary_inputs[i].orig_var = NULL;
++         }
++      }
++   }
++
++   if (!emulate_layer && !emulate_cons && !emulate_bary) {
++      ralloc_free(fs_clone);
++      ralloc_free(vs_nir);
++      return VK_SUCCESS;
++   }
++
++   if (!emulate_cons && layer_var == NULL && viewport_var == NULL &&
++       !emulate_bary) {
++      ralloc_free(fs_clone);
+       ralloc_free(vs_nir);
+       return VK_SUCCESS;
+    }
+@@ -2181,8 +2720,10 @@
+     * writing gl_Layer itself. */
+    nir_shader *vs_clone = nir_shader_clone(NULL, vs_nir);
+    ralloc_free(vs_nir);
+-   if (vs_clone == NULL)
++   if (vs_clone == NULL) {
++      ralloc_free(fs_clone);
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
+ 
+    struct vs_out_snapshot {
+       nir_variable *clone_var;
+@@ -2194,6 +2735,7 @@
+    unsigned out_count = 0;
+    nir_foreach_variable_with_modes(var, vs_clone, nir_var_shader_out) {
+       if (out_count >= ARRAY_SIZE(outs)) {
++         ralloc_free(fs_clone);
+          ralloc_free(vs_clone);
+          return VK_SUCCESS; /* too many outputs to forward */
+       }
+@@ -2204,10 +2746,54 @@
+       out_count++;
+    }
+    if (out_count == 0) {
++      ralloc_free(fs_clone);
+       ralloc_free(vs_clone);
+       return VK_SUCCESS;
+    }
+ 
++   /* Barycentric emulation: allocate the extra varying
++    * locations (3 flat corners, 1 noperspective position, 3
++    * per-vertex values per interpolated input) past every
++    * existing FS input / VS output location, and resolve each
++    * interpolated input to its VS-output pair. */
++   if (emulate_bary) {
++      unsigned max_loc = VARYING_SLOT_VAR0;
++      nir_foreach_variable_with_modes(var, fs_clone, nir_var_shader_in) {
++         unsigned slots =
++            MAX2(1, (glsl_get_vector_elements(var->type) + 3) / 4);
++         max_loc = MAX2(max_loc, var->data.location + slots);
++      }
++      for (unsigned i = 0; i < out_count; i++) {
++         unsigned slots =
++            MAX2(1, (glsl_get_vector_elements(outs[i].type) + 3) / 4);
++         max_loc = MAX2(max_loc, outs[i].orig_data.location + slots);
++      }
++      bary_extra_loc = max_loc;
++      for (unsigned i = 0; i < 3; i++)
++         bary_corner_loc[i] = max_loc + i;
++      bary_pos_loc = max_loc + 3;
++
++      for (unsigned k = 0; k < bary_input_count && emulate_bary; k++) {
++         for (unsigned i = 0; i < out_count; i++) {
++            if (outs[i].orig_data.location != bary_inputs[k].location)
++               continue;
++            if (glsl_type_is_array(outs[i].type) ||
++                glsl_type_is_struct(outs[i].type) ||
++                glsl_type_is_interface(outs[i].type)) {
++               emulate_bary = false;
++               break;
++            }
++            bary_inputs[k].pair_idx = (int)i;
++            break;
++         }
++         if (emulate_bary && bary_inputs[k].pair_idx < 0)
++            emulate_bary = false;
++      }
++      if (emulate_bary &&
++          max_loc + 4 + 3 * bary_input_count > VARYING_SLOT_VAR0 + 32)
++         emulate_bary = false;
++   }
++
+    /* Rename outputs to sequential VARYING_SLOT_VARn slots, position
+     * first at VAR0 (mirroring vk_meta_draw_rects' use_gs path:
+     * GS position inputs are matched first). */
+@@ -2299,6 +2885,62 @@
+       viewport_out->data.location = VARYING_SLOT_VIEWPORT;
+    }
+ 
++   /* Barycentric emulation varyings: flat corner (NDC xy,
++    * clip w) outputs constant across the emit loop, a
++    * noperspective per-vertex NDC position varying, and flat
++    * per-vertex values for interpolated inputs. */
++   nir_variable *bary_corner_out[3] = { NULL, NULL, NULL };
++   nir_variable *bary_pos_out = NULL;
++   nir_variable *bary_interp_out[16][3];
++   nir_def *bary_ndc[3] = { NULL, NULL, NULL };
++   nir_def *bary_corner_val[3] = { NULL, NULL, NULL };
++   memset(bary_interp_out, 0, sizeof(bary_interp_out));
++   if (emulate_bary && pos_pair >= 0) {
++      for (unsigned j = 0; j < 3; j++) {
++         nir_deref_instr *pos_deref = nir_build_deref_array_imm(
++            b, nir_build_deref_var(b, pairs[pos_pair].in_var), j);
++         nir_def *pos = nir_load_deref(b, pos_deref);
++         nir_def *w = nir_channel(b, pos, 3);
++         nir_def *ndc = nir_fdiv(b, nir_trim_vector(b, pos, 2),
++                                 nir_vec2(b, w, w));
++         bary_ndc[j] = ndc;
++         bary_corner_val[j] = nir_vec4(b, nir_channel(b, ndc, 0),
++                                       nir_channel(b, ndc, 1), w,
++                                       nir_imm_float(b, 0.0f));
++
++         char name[32];
++         snprintf(name, sizeof(name), "emu_bary_corner%u", j);
++         bary_corner_out[j] =
++            nir_variable_create(b->shader, nir_var_shader_out,
++                                glsl_vec4_type(), name);
++         bary_corner_out[j]->data.location = bary_corner_loc[j];
++         bary_corner_out[j]->data.driver_location = bary_corner_loc[j];
++         bary_corner_out[j]->data.interpolation = INTERP_MODE_FLAT;
++      }
++
++      bary_pos_out = nir_variable_create(b->shader, nir_var_shader_out,
++                                         glsl_vec2_type(), "emu_bary_pos");
++      bary_pos_out->data.location = bary_pos_loc;
++      bary_pos_out->data.driver_location = bary_pos_loc;
++      bary_pos_out->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
++
++      for (unsigned k = 0; k < bary_input_count; k++) {
++         int pi = bary_inputs[k].pair_idx;
++         for (unsigned j = 0; j < 3; j++) {
++            char name[32];
++            snprintf(name, sizeof(name), "emu_bary_in%u_%u", k, j);
++            bary_interp_out[k][j] =
++               nir_variable_create(b->shader, nir_var_shader_out,
++                                   outs[pi].type, name);
++            bary_interp_out[k][j]->data.location =
++               bary_pos_loc + 1 + 3 * k + j;
++            bary_interp_out[k][j]->data.driver_location =
++               bary_pos_loc + 1 + 3 * k + j;
++            bary_interp_out[k][j]->data.interpolation = INTERP_MODE_FLAT;
++         }
++      }
++   }
++
+    /* Conservative rasterization: expand (OVERESTIMATE) or shrink
+     * (UNDERESTIMATE) each triangle by offsetting its edges in pixel
+     * space.  The guaranteed overestimate is the pixel half-diagonal so
+@@ -2396,6 +3038,21 @@
+             nir_build_deref_array_imm(b, nir_build_deref_var(b, viewport_in), v);
+          nir_store_var(b, viewport_out, nir_load_deref(b, vp_deref), 1);
+       }
++      if (bary_corner_out[0] != NULL) {
++         for (unsigned j = 0; j < 3; j++)
++            nir_store_var(b, bary_corner_out[j], bary_corner_val[j], 0xf);
++         nir_store_var(b, bary_pos_out, bary_ndc[v], 0x3);
++         for (unsigned k = 0; k < bary_input_count; k++) {
++            int pi = bary_inputs[k].pair_idx;
++            for (unsigned j = 0; j < 3; j++) {
++               nir_deref_instr *in_deref = nir_build_deref_array_imm(
++                  b, nir_build_deref_var(b, pairs[pi].in_var), j);
++               nir_store_var(b, bary_interp_out[k][j],
++                             nir_load_deref(b, in_deref),
++                             pairs[pi].write_mask);
++            }
++         }
++      }
+       nir_emit_vertex(b);
+    }
+    nir_end_primitive(b);
+@@ -2410,6 +3067,87 @@
+ 
+    nir_shader *gs_nir = b->shader;
+ 
++   /* Barycentric emulation: create the FS-side corner/pos/
++    * interpolated-input varyings, rewrite the FS clone's
++    * barycentric intrinsics to a solve over them, and swap in
++    * a precomp for the rewritten FS. */
++   if (emulate_bary && bary_corner_out[0] != NULL) {
++      struct bary_fs_ctx ctx;
++      memset(&ctx, 0, sizeof(ctx));
++      ctx.inputs = bary_inputs;
++      ctx.input_count = bary_input_count;
++
++      for (unsigned j = 0; j < 3; j++) {
++         char name[32];
++         snprintf(name, sizeof(name), "emu_bary_corner%u", j);
++         ctx.corner_vars[j] = nir_variable_create(fs_clone,
++                                                  nir_var_shader_in,
++                                                  glsl_vec4_type(), name);
++         ctx.corner_vars[j]->data.location = bary_corner_loc[j];
++         ctx.corner_vars[j]->data.driver_location = bary_corner_loc[j];
++         ctx.corner_vars[j]->data.interpolation = INTERP_MODE_FLAT;
++      }
++      ctx.pos_var = nir_variable_create(fs_clone, nir_var_shader_in,
++                                        glsl_vec2_type(), "emu_bary_pos");
++      ctx.pos_var->data.location = bary_pos_loc;
++      ctx.pos_var->data.driver_location = bary_pos_loc;
++      ctx.pos_var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
++
++      for (unsigned k = 0; k < bary_input_count; k++) {
++         int pi = bary_inputs[k].pair_idx;
++         for (unsigned j = 0; j < 3; j++) {
++            char name[32];
++            snprintf(name, sizeof(name), "emu_bary_in%u_%u", k, j);
++            bary_inputs[k].fs_vars[j] =
++               nir_variable_create(fs_clone, nir_var_shader_in,
++                                   outs[pi].type, name);
++            bary_inputs[k].fs_vars[j]->data.location =
++               bary_pos_loc + 1 + 3 * k + j;
++            bary_inputs[k].fs_vars[j]->data.driver_location =
++               bary_pos_loc + 1 + 3 * k + j;
++            bary_inputs[k].fs_vars[j]->data.interpolation =
++               INTERP_MODE_FLAT;
++         }
++      }
++
++      bary_rewrite_fs(fs_clone, &ctx);
++
++      blake3_hash fs_key;
++      {
++         struct mesa_blake3 fs_ctx;
++         _mesa_blake3_init(&fs_ctx);
++         _mesa_blake3_update(&fs_ctx, fs_stage->precomp->cache_key,
++                             sizeof(fs_stage->precomp->cache_key));
++         const unsigned char fs_salt = 0xB2;
++         _mesa_blake3_update(&fs_ctx, &fs_salt, sizeof(fs_salt));
++         _mesa_blake3_update(&fs_ctx, &bary_input_count,
++                             sizeof(bary_input_count));
++         _mesa_blake3_final(&fs_ctx, fs_key);
++      }
++
++      struct vk_pipeline_precomp_shader *new_fs_precomp =
++         vk_pipeline_precomp_shader_create(
++            device, fs_key, sizeof(fs_key), &fs_stage->precomp->rs,
++            fs_clone, fs_stage->precomp->embedded_sampler_count,
++            fs_stage->precomp->embedded_samplers);
++      ralloc_free(fs_clone);
++      fs_clone = NULL;
++      if (new_fs_precomp == NULL) {
++         ralloc_free(gs_nir);
++         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++      }
++      if (fs_stage->shader != NULL) {
++         vk_shader_unref(device, fs_stage->shader);
++         fs_stage->shader = NULL;
++      }
++      vk_pipeline_precomp_shader_unref(device, fs_stage->precomp);
++      fs_stage->precomp = new_fs_precomp;
++      memcpy(fs_stage->precomp_key, fs_key, sizeof(fs_stage->precomp_key));
++   } else {
++      ralloc_free(fs_clone);
++      fs_clone = NULL;
++   }
++
+    /* Precomp objects for the transformed VS and the GS.  Neither goes
+     * into the shared cache: their keys are derived from the VS key so
+     * they cannot collide with untransformed entries. */
+@@ -2431,6 +3169,15 @@
+       _mesa_blake3_update(&gs_ctx, &output_primitive, sizeof(output_primitive));
+       const unsigned char cons_salt = emulate_cons ? 0x2B : 0x00;
+       _mesa_blake3_update(&gs_ctx, &cons_salt, sizeof(cons_salt));
++      const unsigned char bary_salt =
++         (emulate_bary && bary_corner_out[0] != NULL) ? 0xB1 : 0x00;
++      _mesa_blake3_update(&gs_ctx, &bary_salt, sizeof(bary_salt));
++      if (bary_salt) {
++         _mesa_blake3_update(&gs_ctx, &bary_input_count,
++                             sizeof(bary_input_count));
++         _mesa_blake3_update(&gs_ctx, &bary_extra_loc,
++                             sizeof(bary_extra_loc));
++      }
+       if (emulate_cons) {
+          _mesa_blake3_update(&gs_ctx, &cons_mode, sizeof(cons_mode));
+          _mesa_blake3_update(&gs_ctx, &cons_extra, sizeof(cons_extra));
