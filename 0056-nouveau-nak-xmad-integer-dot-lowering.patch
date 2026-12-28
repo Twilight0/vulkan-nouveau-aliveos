@@ -1,0 +1,399 @@
+# NAK: lower integer dot products with Maxwell/Pascal XMAD.
+#
+# Maxwell and Pascal have no IDP/DP4A instruction, so NIR previously
+# expanded 4x8 and 2x16 integer dot products into per-byte PRMT extracts
+# followed by separate IMUL/IADD instructions.  Use the 16-bit
+# multiply-add XMAD instruction to halve the instruction count:
+#
+#  - 4x8: two PRMTs per source pack two sign/zero-extended bytes into
+#    16-bit lanes, then four XMADs (h0/h1) accumulate the products.
+#  - 2x16: two XMADs (h0/h1) multiply and accumulate the packed halves
+#    directly, with no extraction.
+#
+# Advertise the dot-product caps to NIR on SM50..SM69 so NAK receives
+# the dot instructions, keep the existing IDP.4A path on SM70+, and keep
+# the NIR software expansion on Fermi.
+#
+# Verified on GM108: compute shader exercising packed 4x8 (SDot, UDot,
+# SUDot, add and AccSat forms) and 2x16 vectors (signed/unsigned, add
+# and AccSat forms) matches the host reference for all 64 vectors;
+# vk_smoke and the existing compute/mesh probes still pass.
+#
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -174,9 +174,10 @@
+         has_shfr32: dev.sm >= 32,
+         has_iadd3: dev.sm >= 70,
+         has_imad32: dev.sm >= 70,
+-        has_sdot_4x8: dev.sm >= 70,
+-        has_udot_4x8: dev.sm >= 70,
+-        has_sudot_4x8: dev.sm >= 70,
++        has_sdot_4x8: dev.sm >= 50,
++        has_udot_4x8: dev.sm >= 50,
++        has_sudot_4x8: dev.sm >= 50,
++        has_dot_2x16: dev.sm >= 50 && dev.sm < 70,
+         // We set .ftz on f32 by default so we can support fmulz whenever the client
+         // doesn't explicitly request denorms.
+         has_fmulz_no_denorms: true,
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -376,6 +376,117 @@
+     Cont,
+ }
+ 
++fn lower_xmad<B: SSABuilder>(
++    b: &mut B,
++    srcs: [Src; 3],
++    src_types: [IntType; 2],
++    src_h1: [bool; 2],
++) -> SSAValue {
++    let dst = b.alloc_ssa(RegFile::GPR);
++    b.push_op(OpXMad {
++        dst: dst.into(),
++        src_types,
++        src_h1,
++        srcs,
++    });
++    dst
++}
++
++fn lower_dot_4x8_xmad<B: SSABuilder>(
++    b: &mut B,
++    a: Src,
++    bsrc: Src,
++    c: Src,
++    a_signed: bool,
++    b_signed: bool,
++) -> SSAValue {
++    let prmt_sel = |byte: u8, signed: bool| {
++        let ext0 = if signed { byte | 0x8 } else { 4 };
++        let ext1 = if signed { (byte + 1) | 0x8 } else { 4 };
++        [byte, ext0, byte + 1, ext1]
++    };
++    let a_lo = b.prmt(a.clone(), 0.into(), prmt_sel(0, a_signed));
++    let a_hi = b.prmt(a, 0.into(), prmt_sel(2, a_signed));
++    let b_lo = b.prmt(bsrc.clone(), 0.into(), prmt_sel(0, b_signed));
++    let b_hi = b.prmt(bsrc, 0.into(), prmt_sel(2, b_signed));
++
++    let src_types = [
++        if a_signed { IntType::I16 } else { IntType::U16 },
++        if b_signed { IntType::I16 } else { IntType::U16 },
++    ];
++
++    let acc = lower_xmad(
++        b,
++        [a_lo.into(), b_lo.into(), c],
++        src_types,
++        [false, false],
++    );
++    let acc = lower_xmad(
++        b,
++        [a_lo.into(), b_lo.into(), acc.into()],
++        src_types,
++        [true, true],
++    );
++    let acc = lower_xmad(
++        b,
++        [a_hi.into(), b_hi.into(), acc.into()],
++        src_types,
++        [false, false],
++    );
++    lower_xmad(
++        b,
++        [a_hi.into(), b_hi.into(), acc.into()],
++        src_types,
++        [true, true],
++    )
++}
++
++fn lower_dot_2x16_xmad<B: SSABuilder>(
++    b: &mut B,
++    a: Src,
++    bsrc: Src,
++    c: Src,
++    signed: bool,
++) -> SSAValue {
++    let src_type = if signed { IntType::I16 } else { IntType::U16 };
++    let acc = lower_xmad(
++        b,
++        [a.clone(), bsrc.clone(), c],
++        [src_type, src_type],
++        [false, false],
++    );
++    lower_xmad(
++        b,
++        [a, bsrc, acc.into()],
++        [src_type, src_type],
++        [true, true],
++    )
++}
++
++fn lower_uadd_sat_xmad<B: SSABuilder>(b: &mut B, x: Src, y: Src) -> SSAValue {
++    let sum = b.iadd(x.clone(), y, 0.into());
++    let ovf = b.isetp(IntCmpType::U32, IntCmpOp::Lt, sum.into(), x);
++    b.sel(ovf.into(), u32::MAX.into(), sum.into())
++}
++
++fn lower_iadd_sat_xmad<B: SSABuilder>(b: &mut B, x: Src, y: Src) -> SSAValue {
++    let sum = b.iadd(x.clone(), y.clone(), 0.into());
++    let y_ge_1 = b.isetp(IntCmpType::I32, IntCmpOp::Ge, y, 1.into());
++    let sum_lt_x = b.isetp(IntCmpType::I32, IntCmpOp::Lt, sum.into(), x.clone());
++    let x_lt_sum = b.isetp(IntCmpType::I32, IntCmpOp::Lt, x, sum.into());
++    let pos = b.sel(
++        sum_lt_x.into(),
++        (i32::MAX as u32).into(),
++        sum.into(),
++    );
++    let neg = b.sel(
++        x_lt_sum.into(),
++        (i32::MIN as u32).into(),
++        sum.into(),
++    );
++    b.sel(y_ge_1.into(), pos.into(), neg.into())
++}
++
+ struct ShaderFromNir<'a> {
+     nir: &'a nir_shader,
+     sm: &'a ShaderModelInfo,
+@@ -1740,31 +1851,64 @@
+                 dst.into()
+             }
+             nir_op_sdot_4x8_iadd => {
+-                let dst = b.alloc_ssa(RegFile::GPR);
+-                b.push_op(OpIDp4 {
+-                    dst: dst.into(),
+-                    src_types: [IntType::I8, IntType::I8],
+-                    srcs: [srcs(0), srcs(1), srcs(2)],
+-                });
+-                dst.into()
++                let (a, bsrc, c) = (srcs(0), srcs(1), srcs(2));
++                if self.sm.sm() >= 70 {
++                    let dst = b.alloc_ssa(RegFile::GPR);
++                    b.push_op(OpIDp4 {
++                        dst: dst.into(),
++                        src_types: [IntType::I8, IntType::I8],
++                        srcs: [a, bsrc, c],
++                    });
++                    dst.into()
++                } else {
++                    lower_dot_4x8_xmad(b, a, bsrc, c, true, true).into()
++                }
+             }
+             nir_op_sudot_4x8_iadd => {
+-                let dst = b.alloc_ssa(RegFile::GPR);
+-                b.push_op(OpIDp4 {
+-                    dst: dst.into(),
+-                    src_types: [IntType::I8, IntType::U8],
+-                    srcs: [srcs(0), srcs(1), srcs(2)],
+-                });
+-                dst.into()
++                let (a, bsrc, c) = (srcs(0), srcs(1), srcs(2));
++                if self.sm.sm() >= 70 {
++                    let dst = b.alloc_ssa(RegFile::GPR);
++                    b.push_op(OpIDp4 {
++                        dst: dst.into(),
++                        src_types: [IntType::I8, IntType::U8],
++                        srcs: [a, bsrc, c],
++                    });
++                    dst.into()
++                } else {
++                    lower_dot_4x8_xmad(b, a, bsrc, c, true, false).into()
++                }
+             }
+             nir_op_udot_4x8_uadd => {
+-                let dst = b.alloc_ssa(RegFile::GPR);
+-                b.push_op(OpIDp4 {
+-                    dst: dst.into(),
+-                    src_types: [IntType::U8, IntType::U8],
+-                    srcs: [srcs(0), srcs(1), srcs(2)],
+-                });
+-                dst.into()
++                let (a, bsrc, c) = (srcs(0), srcs(1), srcs(2));
++                if self.sm.sm() >= 70 {
++                    let dst = b.alloc_ssa(RegFile::GPR);
++                    b.push_op(OpIDp4 {
++                        dst: dst.into(),
++                        src_types: [IntType::U8, IntType::U8],
++                        srcs: [a, bsrc, c],
++                    });
++                    dst.into()
++                } else {
++                    lower_dot_4x8_xmad(b, a, bsrc, c, false, false).into()
++                }
++            }
++            nir_op_sdot_2x16_iadd => {
++                let (a, bsrc, c) = (srcs(0), srcs(1), srcs(2));
++                lower_dot_2x16_xmad(b, a, bsrc, c, true).into()
++            }
++            nir_op_udot_2x16_uadd => {
++                let (a, bsrc, c) = (srcs(0), srcs(1), srcs(2));
++                lower_dot_2x16_xmad(b, a, bsrc, c, false).into()
++            }
++            nir_op_sdot_2x16_iadd_sat => {
++                let (a, bsrc, c) = (srcs(0), srcs(1), srcs(2));
++                let dot = lower_dot_2x16_xmad(b, a, bsrc, 0.into(), true);
++                lower_iadd_sat_xmad(b, dot.into(), c).into()
++            }
++            nir_op_udot_2x16_uadd_sat => {
++                let (a, bsrc, c) = (srcs(0), srcs(1), srcs(2));
++                let dot = lower_dot_2x16_xmad(b, a, bsrc, 0.into(), false);
++                lower_uadd_sat_xmad(b, dot.into(), c).into()
+             }
+             nir_op_u2f16 | nir_op_u2f32 | nir_op_u2f64 => {
+                 let src_bits = alu.get_src(0).src.bit_size();
+--- a/src/nouveau/compiler/nak/ir.rs
++++ b/src/nouveau/compiler/nak/ir.rs
+@@ -4055,6 +4055,46 @@
+ }
+ impl_display_for_op!(OpIDp4);
+ 
++/// Multiplies two 16-bit halves and accumulates into a 32-bit result.
++/// Maxwell/Pascal `XMAD` instruction.  Each source selects its low (`h0`)
++/// or high (`h1`) half via `src_h1`, interpreted as signed or unsigned
++/// according to `src_types`.
++#[repr(C)]
++#[derive(SrcsAsSlice, DstsAsSlice)]
++pub struct OpXMad {
++    #[dst_type(GPR)]
++    pub dst: Dst,
++
++    pub src_types: [IntType; 2],
++
++    pub src_h1: [bool; 2],
++
++    #[src_type(ALU)]
++    pub srcs: [Src; 3],
++}
++
++impl DisplayOp for OpXMad {
++    fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(
++            f,
++            "xmad{}{}",
++            self.src_types[0], self.src_types[1],
++        )?;
++        if self.src_h1[0] {
++            write!(f, ".h1")?;
++        }
++        if self.src_h1[1] {
++            write!(f, ".h1")?;
++        }
++        write!(
++            f,
++            " {} {} {}",
++            self.srcs[0], self.srcs[1], self.srcs[2],
++        )
++    }
++}
++impl_display_for_op!(OpXMad);
++
+ #[repr(C)]
+ #[derive(SrcsAsSlice, DstsAsSlice)]
+ pub struct OpIMad {
+@@ -8193,6 +8233,7 @@
+     IAdd3(Box<OpIAdd3>),
+     IAdd3X(Box<OpIAdd3X>),
+     IDp4(Box<OpIDp4>),
++    XMad(Box<OpXMad>),
+     IMad(Box<OpIMad>),
+     IMad64(Box<OpIMad64>),
+     IMul(Box<OpIMul>),
+@@ -8360,7 +8401,7 @@
+ 
+             // Integer ALU
+             Op::BRev(_) | Op::Flo(_) | Op::PopC(_) => false,
+-            Op::IMad(_) | Op::IMul(_) => sm >= 70,
++            Op::IMad(_) | Op::IMul(_) | Op::XMad(_) => sm >= 70,
+             Op::BMsk(_)
+             | Op::IAbs(_)
+             | Op::IAdd2(_)
+@@ -8551,6 +8592,7 @@
+             | Op::IAdd3(_)
+             | Op::IAdd3X(_)
+             | Op::IDp4(_)
++            | Op::XMad(_)
+             | Op::IMad64(_)
+             | Op::IMnMx(_)
+             | Op::ISetP(_)
+@@ -9112,6 +9154,7 @@
+             | Op::IAdd3(_)
+             | Op::IAdd3X(_)
+             | Op::IDp4(_)
++            | Op::XMad(_)
+             | Op::IMad(_)
+             | Op::IMad64(_)
+             | Op::IMul(_)
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+@@ -123,6 +123,7 @@
+         | Op::IAdd3(_)
+         | Op::IAdd3X(_)
+         | Op::IDp4(_)
++        | Op::XMad(_)
+         | Op::IMad64(_)
+         | Op::IMnMx(_)
+         | Op::ISetP(_)
+@@ -271,7 +272,7 @@
+ 
+         // Integer ALU
+         Op::BRev(_) | Op::Flo(_) | Op::PopC(_) => 15,
+-        Op::IMad(_) | Op::IMul(_) => {
++        Op::IMad(_) | Op::IMul(_) | Op::XMad(_) => {
+             assert!(sm.sm() < 70);
+             86
+         }
+--- a/src/nouveau/compiler/nak/sm50.rs
++++ b/src/nouveau/compiler/nak/sm50.rs
+@@ -1402,6 +1402,44 @@
+     }
+ }
+ 
++impl SM50Op for OpXMad {
++    fn legalize(&mut self, b: &mut LegalizeBuilder) {
++        use RegFile::GPR;
++        let [src0, src1, src2] = &mut self.srcs;
++        b.copy_alu_src_if_not_reg(src0, GPR, SrcType::ALU);
++        b.copy_alu_src_if_not_reg(src1, GPR, SrcType::ALU);
++        b.copy_alu_src_if_not_reg(src2, GPR, SrcType::ALU);
++    }
++
++    fn encode(&self, e: &mut SM50Encoder<'_>) {
++        e.set_opcode(0x5b00);
++
++        e.set_bit(
++            48,
++            match self.src_types[0] {
++                IntType::U16 => false,
++                IntType::I16 => true,
++                _ => panic!("Invalid xmad source type"),
++            },
++        );
++        e.set_bit(
++            49,
++            match self.src_types[1] {
++                IntType::U16 => false,
++                IntType::I16 => true,
++                _ => panic!("Invalid xmad source type"),
++            },
++        );
++        e.set_bit(53, self.src_h1[0]);
++        e.set_bit(35, self.src_h1[1]);
++
++        e.set_dst(&self.dst);
++        e.set_reg_src(8..16, &self.srcs[0]);
++        e.set_reg_src(20..28, &self.srcs[1]);
++        e.set_reg_src(39..47, &self.srcs[2]);
++    }
++}
++
+ impl SM50Op for OpIMul {
+     fn legalize(&mut self, b: &mut LegalizeBuilder) {
+         use RegFile::GPR;
+@@ -3326,6 +3364,7 @@
+             Op::I2F($x) => $y,
+             Op::I2I($x) => $y,
+             Op::IMad($x) => $y,
++            Op::XMad($x) => $y,
+             Op::IMul($x) => $y,
+             Op::IMnMx($x) => $y,
+             Op::ISetP($x) => $y,
