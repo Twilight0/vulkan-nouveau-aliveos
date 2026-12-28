@@ -108,6 +108,7 @@ source=(
   "0046-nouveau-nvk-fermi-mark-cb0-dirty-dispatch-indirect.patch"
   "0047-nouveau-nvk-fermi-dedupe-compute-root-desc.patch"
   "0048-nouveau-nvk-mesh-via-gs-pre-turing.patch"
+  "0049-nouveau-nvk-nir-dump-and-replay.patch"
 )
 
 # Rust crates required by Mesa NVK / NAK subprojects (Mesa 26.3.2)
@@ -201,6 +202,7 @@ sha256sums=('a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d'
             '13c71872eb5f7ebd3a95a994ebfdcb57f9165e26cb3756e3f49e18075598609d'
             '64ed9eb2d250eb7375013fcd0e2aa61473fc795ea2440f4e5cbfbe0c6dc80c82'
             'c85aa5f9cdf7e3ab193a4c939f2980ab09881e8b4ace9a3350150bb4c5087043'
+            '6cf69f3f7d856a513de3a09c9c1659570aed656c7cfb82057a23ce24b5b7a140'
             'b8aa498d22c9bbaf482329839bc5620c46be275a19a812e9a22a2b07529a642a'
             '67914ab451f3bfd2e69e5e9d2ef3858484e7074d63f204fd166ec391b54de21d'
             'ed646292ffc8188ef8ea4d1e0e0150fb15a5c2e12ad9b8fc191ae7a8a7f3c4b9'
