@@ -4,6 +4,51 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-5] - 2026-12-28
+
+### Fermi Multisample Storage Gate & SM20 Shuffle Loop (`0048`–`0049`)
+- **`0048-nouveau-nvk-gate-storage-image-multisample-kepler.patch`** (`nvk_physical_device.c`):
+  - Gates `shaderStorageImageMultisample` to `info->cls_eng3d >= KEPLER_A`. Fermi uses bound `SU` descriptors without `GLSL_SAMPLER_DIM_MS` lowering, which panicked in `from_nir.rs::get_image_dim()` (`Unsupported image dimension: 8`) and returned `VK_ERROR_UNKNOWN`.
+  - Fixes all 4 failures in `dEQP-VK.synchronization.op.single_queue.*.write_image_compute_multisample_read_resolve_image.image_64x64_r32_uint` (all 5 now cleanly report `NotSupported`, `0` fail, `0` panic).
+- **`0049-nouveau-nak-loop-sm20-shuffle-ballot.patch`** (`nak_nir.c`):
+  - Replaces the unrolled 32/64-`nir_ballot()` expansion in `build_sm20_shuffle_scalar()` with a `nir_loop_control_dont_unroll` loop for `16`/`32`/`64`-bit scalars (combining 64-bit `lo`/`hi` halves into a single 32-iteration loop), keeping `<= 8`-bit unrolled, collecting intrinsics before mutating CF, and reporting `nir_metadata_none`.
+  - Fixes the Milestone 4 `subgroups.{clustered,arithmetic}.*` 64-bit compile-time blowup (`GF106`):
+    - `subgroups.clustered.compute.*u64vec4*`: **`7/7`** supported `PASS` in **`17.1s`** (previously timed out at `30s`).
+    - `subgroups.arithmetic.compute.*u64vec4*`: **`21/21`** supported `PASS` in **`23.1s`** (previously timed out at `45s`).
+    - `subgroups.shuffle.compute.*{u64vec4,uvec4,u16vec4}*`: **`14/14` each** (`1.6s` for `u64vec4`).
+    - `subgroups.clustered.compute.*uvec4*`: **`7/7`** supported `PASS` (`0` fail).
+  - Zero kernel faults.
+
+### Rebased PR `#21`/`#22`/`#24` Patches (`0050`–`0053`)
+- **`0050-nouveau-nvk-fermi-tex-cache-flush-invalidate.patch`** (rebased from PR `#24`):
+  - Adds atomic table version counters to `nvk_descriptor_table` (bumped on write/clear) and stamps Fermi cached `TIC`/`TSC` slots so `TSC_FLUSH`/`TIC_FLUSH` only fire on bind change or stale version, plus usage-gated cross-engine invalidation (`fermi_tex_used`).
+- **`0051-nouveau-nak-prepass-reject-cycle-worse-orders.patch`** (rebased from PR `#21`):
+  - Rejects `opt_instr_sched_prepass` candidate orders whose simulated dependency-graph issue cycles exceed the original schedule.
+- **`0052-nouveau-nak-phi-web-home-persistence.patch`** (rebased from PR `#21`):
+  - Keeps `phi_webs` home register stable across blocks instead of overwriting it with transient fallback assignments.
+- **`0053-nouveau-nak-cycles-stats-logging.patch`** (rebased from PR `#22`):
+  - Makes `NAK_DEBUG=cycles` print the per-shader summary (without hex dumps) and adds optional `NAK_STATS_FILE` logging (`instrs >= 100`).
+
+### Fermi `SM20` `BAR.SYNC` `$r0` Clobber Fix (`0054`) — Fixes `realesrgan-ncnn-vulkan`
+- **`0054-nouveau-nak-sm20-bar-dst-rz.patch`** (`sm20.rs`):
+  - `SM20Op for OpBar` left encoding bits `14..20` at `0` (`$r0`) instead of `63` (`rZ` / `Dst::None`). `envydis` confirmed `fff01c04 50ee0000 -> bar popc 0x1 $r0 0x0 0x0 0x1`, causing every `bar.sync` on Fermi to overwrite `$r0` with the barrier popcount (e.g. `0x40 = 64` for an `8×8` workgroup).
+  - Adding `e.set_dst(14..20, &Dst::None);` encodes `ffffdc04 50ee0000 -> bar popc 0x1 0x0 0x0 0x0 0x1`.
+  - **Verified on `GF106` (`0` kernel faults)**:
+    - `t_r0` (bare `barrier()`): `64/64` bad → **`0/64`**
+    - `test_sh64` (`4096 B` shared): `42/64` bad → **`0/64`**
+    - `test_sh64_dbg` (`4096 B` copy): `504/512` bad → **`0/512`**
+    - `realesr-animevideov3-x4` (`flat128.png`): `72.8%` zero `(22.7,13.5,29.3)` → **`0.0%` zero `(92.3,123.1,162.8)`** (expected `(90,120,160)`)
+    - `realesr-animevideov3-x2` (`flat128.png`): `100.0%` zero → **`0.0%` zero `(92.5,123.0,163.0)`**
+    - `realesr-animevideov3-x4` (RGB gradient): **`0.0%` zero, `MAD=5.89/255`**
+    - `realesrgan-x4plus -t 32` (`flat128.png`): `100.0%` zero → **`0.0%` zero `(92.3,122.3,161.2)`**
+    - `realesrgan-x4plus-anime -t 32` (`flat128.png`): **`0.0%` zero `(89.0,119.0,159.7)`**
+    - *(Note: `realesrgan-x4plus` with default `-t 0` still hits a 10s kernel job timeout on its single giant RRDBNet submission; `-t 32` completes cleanly with zero faults.)*
+
+### Packaging
+- `pkgrel` bumped (`1:26.3.2-4` -> `1:26.3.2-5`), `0048`–`0054` added to `source`, checksums and `.SRCINFO` updated.
+
+---
+
 ## [1:26.3.2-4] - 2026-12-28
 
 ### Fermi Texture Limits, Multi-Sampler & Unnormalized Coords (`0043`–`0044`)
