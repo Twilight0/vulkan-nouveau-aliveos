@@ -70,3 +70,19 @@ NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1 WINEDLLOVERRIDES="dxgi,d3d9,d3d10core,d3d11=
 
 - [`nouveau-dkms`](https://github.com/Twilight0/nouveau-dkms) — out-of-tree Nouveau kernel driver with Fermi reclocking, VBlank sync, and `VM_BIND` / `EXEC` syncobj uAPI
 - [`mesa-aliveos`](https://github.com/Twilight0/mesa-aliveos) — Gallium OpenGL and VA-API drivers with Nouveau VP4/Fermi fixes
+
+## Support
+
+This project is free and open-source software, maintained by Twilight0.
+It is provided free of charge; no physical goods, paid support, priority
+service, or other benefits are sold.
+
+If the project helps keep your older NVIDIA GPU useful on a modern Linux
+system, you can voluntarily sponsor its maintenance through
+[GitHub Sponsors](https://github.com/sponsors/Twilight0) or
+[Open Collective](https://opencollective.com/nouveau-dkms).
+Sponsorship supports maintainer time, hardware testing, documentation, and
+releases. It does not purchase software, support, or priority treatment.
+
+Questions and problem reports are welcome through GitHub Issues and
+Discussions. Monthly sponsorships can be cancelled at any time.
