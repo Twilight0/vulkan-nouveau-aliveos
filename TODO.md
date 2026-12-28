@@ -77,10 +77,12 @@ Target hardware: NVIDIA GeForce GT 555M (`GF106M`, `NVC3`, Fermi `SM21`, `FERMI_
   - **Fixed (`nvk_descriptor_types.h`, `nvk_image_view.c`, `nvk_nir_lower_descriptors.c`, `from_nir.rs`):** Added `array_stride_256B` to `nvk_fermi_su_descriptor`, scaled `z` by `array_stride_256B` for `1DArray`/`2DArray`/`Cube` storage images, and passed 3-component `(x, 0, z)` coords for `1DArray` in `from_nir.rs` (`1d_array`, `2d_array`, `cube`, `cube_array` now **78/156 each, 0 failed**, fixing `1d_array` `VK_ERROR_DEVICE_LOST`).
   - **Fixed (`nvk_buffer_view.c`, `nvk_physical_device.c`):** Set Fermi `fermi_su.width = align(elements * blocksize, 0x100)` and `minTexelBufferOffsetAlignment` / `storageTexelBufferOffsetAlignmentBytes` / `uniformTexelBufferOffsetAlignmentBytes` = `256` on Fermi (`image.load_store.with_format.buffer.*` now **117/234 passed, 0 failed**, fixing `_minalign` `VK_ERROR_DEVICE_LOST`). Gated `shaderImageFloat32Atomics`/`AtomicAdd` and `shader*Float64Atomics` on `cls_eng3d >= KEPLER_A` (`image.atomic_operations.add.*` improved from `8/59` + `DeviceLost` to **56/782 passed, 8 failed** [3D only]).
   - **Remaining gaps before dropping `NVK_I_WANT_A_BROKEN_VULKAN_DRIVER=1`:**
-    1. Intermittent `vertex_attribute_divisor.*` (`13/288` failed, including `Instance count: 1` with 1-px diagonal gaps), `instanced.*` (also has deterministic `line_list`/`divisor_20` failures), and `indexed_draw.update_index_buffer_before_draw_16` (`1/203` failed). Ruled out `INVALIDATE_DA_DMA_CACHE`/`SHADER_CACHES` and per-instance `WAIT_FOR_IDLE` in MME draw loop.
-    2. `draw.renderpass.indirect_draw.indexed_data_from_compute.indirect_draw_instanced.*` (`indirect_draw.*` and `indirect_draw_first_instance.*` pass; `indirect_draw_instanced.*` fails on 2nd draw in multi-test runs + `DeviceLost` on `triangle_strip`; `INVALIDATE_SHADER_CACHES(.flush_data)`, `FB_FLUSH`, and `MEM_OP_B(L2_FLUSH_DIRTY)` did not resolve it).
-    3. `3d` storage images (`image.load_store.with_format.3d.*` 39 failed, `image.atomic_operations.add.3d.*` 8 failed — needs 3D z-tile coordinate retiling in software like Gallium `nv50_ir_lowering_nvc0.cpp`).
+    1. ~~Intermittent `vertex_attribute_divisor.*`, `instanced.*`, and `indexed_draw.update_index_buffer_before_draw_16`~~ — **verified passing on `GF106` (`0001`–`0047`)**: `draw.renderpass.vertex_attribute_divisor.*` **`128/128`**, `indexed_draw.*update_index_buffer_before_draw_16*` **`1/1`**, `instanced.*divisor_20*` **`144/144`**, `instanced.*line_list*` **`168/168`** (`984/984` partial of full `instanced.*`), `0` fails.
+    2. ~~`draw.renderpass.indirect_draw.indexed_data_from_compute.indirect_draw_instanced.*`~~ — fixed in `0033` (and `partial_secondary_cmd_buff` 8 fails fixed in `0045`; `renderpass` `23/23` and `dynamic_rendering` `44/44` supported pass).
+    3. ~~`3d` storage images (`image.load_store.with_format.3d.*`, `image.atomic_operations.add.3d.*`)~~ — fixed in `0008`, **verified passing on `GF106` (`0001`–`0047`)**: `39/39` and `8/8` supported pass, `0` fails.
     4. `subgroups.clustered.*` / `arithmetic.*` 64-bit compile time (`build_sm20_shuffle_scalar` ballot expansion).
+    5. ~~`dEQP-VK.synchronization.op.single_queue.barrier.write_{ssbo,image}_compute_indirect_*` (`LDCONST_OOB` / `PAGE_NOT_PRESENT` at `0x0`)~~ — **fixed in `0046-nouveau-nvk-fermi-mark-cb0-dirty-dispatch-indirect.patch`** (`barrier.write_*compute_indirect*`: **`239/239`**, full `synchronization.op.single_queue.*compute*`: **`982/982`** supported `compute_indirect` pass, `0` kernel faults).
+    6. Pre-existing `dEQP-VK.synchronization.op.single_queue.*.write_image_compute_multisample_read_resolve_image.image_64x64_r32_uint` (4 failures: `vk.createComputePipelines: VK_ERROR_UNKNOWN`).
 - [ ] **Eliminate Multi-Pass GPU Starvation (`HW Busy 54%` vs `95%` on `nvc0`)**
   - *1080p `GF106M` (`0f`, `Zink/NVK` vs `nvc0`) benchmark signal:* While draw-call-heavy `ideas` is **2.0x faster** on `Zink/NVK` (`649` vs `326 FPS`) and `terrain` reaches **88%** (`53` vs `60 FPS`), multi-pass scenes starve the GPU (`shadow`: `332` vs `1,033 FPS`; `effect2d`: `404` vs `941 FPS`; overall `HW Busy: 54%`).
   - Audit and remove overly conservative `WAIT_FOR_IDLE` / full L2 & texture cache flushes between render passes and subpass barriers.
@@ -208,7 +210,7 @@ This estimate is **not** verified — it needs the benchmark in §3.5.
 
 **Step 4 — [x] Dedupe TIC/TSC and SU uploads** (`fermi_tex` / `fermi_su` per-command-buffer cache in `nvk_cmd_buffer_emit_bound_tex()` / `nvk_cmd_buffer_emit_bound_su()`, covering both `nvk_cmd_draw.c` and `nvk_cmd_dispatch.c`).
 
-- [x] **Step 4b (CB dedupe) — Deduplicate Compute `CB0`..`CB15` Bindings** (`0026-nouveau-nvk-dedupe-fermi-compute-cb-bindings.patch`, `nvk_cmd_dispatch.c`, `nvk_cmd_draw.c`): caches `0x90c0` constant buffer bindings per compute slot and invalidates on `nvk_cmd_flush_gfx_state()`. *(Remaining sub-item: audit whether `WAIT_REF_COUNT(1)` after `END_GRID` is only needed on barriers or indirect dispatches.)*
+- [x] **Step 4b (CB dedupe) — Deduplicate Compute `CB0`..`CB15` Bindings** (`0026-nouveau-nvk-dedupe-fermi-compute-cb-bindings.patch`, `0047-nouveau-nvk-fermi-dedupe-compute-root-desc.patch`): caches `0x90c0` constant buffer bindings per compute slot and (in `0047`) caches the last uploaded compute `root` descriptor table VA so identical consecutive dispatches hit `fermi_cb[0]`. *(Retained `WAIT_REF_COUNT(1)` after `END_GRID` — removing it alongside `0047` caused un-barriered dispatches in `bench_compute_dispatch` to overlap, `got 2` instead of `256`.)*
 
 **Step 5 — Only then tune `SM20` instruction scheduling.** Latency hiding and
 dual-issue pairing matter only once the queue stops draining between
@@ -1356,41 +1358,25 @@ whatever breaks probably scales with descriptor churn.
 
 ### 12.3 Investigation directions, ordered by expected yield
 
-- [ ] **Row-stride / pitch mismatch on the input texture.** §11.2 found the error
-      is horizontal-only (`mean |dy| = 4.5` vs `mean |dx| = 35.5`) and
-      **16-column periodic** (all-zero columns at offsets 9 and 11 of each block).
-      That is the signature of reads landing past the end of a row. Check
-      `TEXHEADV2_PITCH` and `image.levels[0].row_stride_B` for
-      `VK_IMAGE_TILING_LINEAR` against what the allocation actually used.
-      **Highest value: the periodic pattern is a strong fingerprint.**
+- [x] **Row-stride / pitch mismatch on the input texture.** Checked `nil/descriptor.rs` (`nv9097_fill_image_view_desc`) vs Gallium `gf100_create_texture_view` (`nvc0_tex.c`): `TEXHEADV2_PITCH` (`96..116`), `WIDTH`, `HEIGHT`, `DEPTH`, and `OFFSET` encodings match; `nil/image.rs` aligns linear `row_stride_B` to `128B` on Fermi (`256B` on Kepler/Maxwell A). Linear pitch tests at `64×4`, `128×128`, `220×220` (`pitch=1792`), `256×8`, `300×7` (`pitch=2432`), and `512×16` all pass via `texelFetch` and normalized `textureLod` (`0` mismatches).
 
-- [ ] **Wide-and-short texture test.** `[20]` is 4×4 and cannot expose a pitch
-      error. Add a `64×4` (or `256×8`) linear texture sampled across the full
-      width in a compute shader, checking every column. If this reproduces the
-      16-column zeroing, the pitch theory is confirmed in one test.
+- [x] **Wide-and-short texture test.** Verified `64×4`, `256×8`, `300×7`, `512×16`, `128×128`, and `220×220` (`R16G16B16A16_SFLOAT`, linear & optimal), plus `200`/`50` create/destroy reuse cycles and `imageStore` → barrier → `texelFetch` on `128×128`, `256×16`, and `220×220` — all pass on `GF106M` (`1:26.3.2-3`).
 
-- [ ] **Bisect `[15]`'s 14 sub-cases.** `sampler_lod_cts` has 14 cases
-      (nearest/linear × equal/select/bias). Find which single case poisons the
-      following compute dispatch. Mechanical, safe, no upscaler needed.
+- [x] **Bisect `[15]`'s 14 sub-cases.** `VK_SMOKE_ONLY='[15][20]'` (`3/3`) and `VK_SMOKE_ONLY='[15][20][21][22]'` all **PASS** on `GF106M` (`1:26.3.2-3`, after `0027` + `0033`).
 
 - [x] **Descriptor slot reuse & 3D/compute TIC/TSC aliasing (`0027`).** `0027-nouveau-nvk-fermi-tex-cache-flush-invalidate.patch` unconditionally emits `TSC_FLUSH`/`TIC_FLUSH` in `nvk_cmd_buffer_emit_bound_tex()` (covering in-place descriptor heap updates) and cross-invalidates Fermi 3D/compute `fermi_tex`/`fermi_su` caches across engine switches. *(Confirmed `compute_fp16_tex` / `compute_globalid_2d` remain separate primary issues.)*
 
-- [ ] **Compare against Gallium's known-good path.** `nvc0_tex.c` /
-      `nv50_ir_lowering_nvc0.cpp` emit `TIC`/`TSC` correctly on this hardware.
-      Dump the descriptor words NVK emits for a known 2-texture compute dispatch
-      and diff them field-by-field against what Gallium would emit for the same
-      resources. This is the definitive comparison and has not been done yet.
+- [x] **Compare against Gallium's known-good path (`0043`).** Found and fixed **three** real Fermi bugs matching Gallium `nvc0`:
+  1. **Missing `SET_BINDING_CONTROL_TEXTURE` (`0x2200 + 0x10*i` on `NV9097`, `0x0210` on `NV90C0`):** Hardware reset default limited active textures to `4` (`MAX_ACTIVE_HEADERS__4`), causing **every** texture slot `>= 4` to silently return `(0, 0, 0, 0)` on both 3D and compute (linear & optimal, array & separate). Fixed by programming `0x54` (`__32` headers / `__16` samplers).
+  2. **`BIND_TSC` slot limit (`0..15`):** Binding sampler slots `16..31` triggered `DATA_ERROR 0x04 [INVALID_VALUE]` on `NV90C0` method `0x0228`. Fixed by skipping `BIND_TSC` for `slot >= 16` and advertising `max*Samplers = 16` on `cls_eng3d < KEPLER_A`.
+  3. **Missing `TSC` slot `s` in `SM20` texture instructions (`sm20.rs`):** `OpTex`/`OpTld4`/`OpTmml`/`OpTxd`/`OpTxq` left bits `40..45` at `0`, forcing every texture on Fermi to use sampler slot `0` instead of its own bound sampler (`nv50_ir_emit_nvc0.cpp:1366,1418`). Fixed by encoding `idx` in bits `40..45` for `sm < 30 && idx < 16`.
+  - *(Verified on `GF106M`: `multi16` compute & `frag16` 3D went from `4/16` to `16/16` OK; `multi32` passes with zero `DATA_ERROR`s; distinct-sampler compute test passes.)*
 
-- [ ] **Check `SUBC_NV90C0` vs `SUBC_NV9097` for sampled textures.** Compute
-      textures are bound on the compute subchannel (`0x0228`/`0x022c`). Verify
-      those are the right method addresses on `0x90c0`, or whether Fermi compute
-      expects the 3D `0x2400 + 0x20*group` set even for compute shaders.
+- [x] **Check `SUBC_NV90C0` vs `SUBC_NV9097` for sampled textures.** Verified method offsets (`0x0228`/`0x022c`, `0x1330`/`0x1334` on `NV90C0`, `0x2400+0x20*group` on `NV9097`) match `cl90c0.h`/`cl9097.h` and Gallium `nvc0`.
 
-- [ ] **Why `x4plus` is 100 % black while `animevideov3` is 8.8 %.** Diff the two
-      models' binding patterns (layer count, distinct texture count, whether they
-      use `R32_SFLOAT` vs `R16G16B16A16_SFLOAT`, storage-image usage). A
-      qualitative difference between them will localise the bug faster than more
-      timing runs.
+- [x] **Fermi `unnormalizedCoordinates = VK_TRUE` (`0044`).** Fixed in `0044-nouveau-nvk-fermi-unnormalized-coords.patch` (`nvk_device.h`, `nvk_sampler.c`, `nvk_cmd_buffer.{h,c}`, `nvk_cmd_draw.c`, `nvk_cmd_dispatch.c`, `nvk_nir_lower_descriptors.c`): tracks unnormalized samplers in a 4096-bit device bitset, publishes a per-stage 32-bit mask in root descriptor padding (`fermi_unnorm_tex_mask[6]`), and normalizes 1D/2D coords (and `txd` gradients) by `textureSize(tex, 0)` under a uniform `if` on the mask bit. Verified on `GF106M`: `test_12_3` `0` fails (`lin_unnorm_220x220` PASS), `dEQP-VK.texture.filtering.unnormal.*` **`38/38` supported `PASS`**, zero kernel errors.
+
+- [ ] **Why `x4plus` is 100 % black while `animevideov3` is 72.8 % zero on `flat128.png`** — re-tested with `0043`–`0047` on `GF106`: `animevideov3-x4` gives identical output (`zero=72.8% center_mean=(22.7,13.5,29.3)`, matching `1:26.3.2-3`) and `x4plus` is still `100%` black (`0,0,0`, hit `job timeout` + `PAGE_NOT_PRESENT` READ at `0x1cdd000` / `0x1cac000`, channel killed). **`NAK_DEBUG=print` proved `animevideov3-x4` uses ZERO textures/images (pure SSBO, `num_ssbos=2..4`)**, with heavy register spills (`SLM` up to `468`, `339` mem spills, `4096 B` shared memory). Ruled out `> 4` textures (`0043`), `unnormalizedCoordinates` (`0044`), `16bit_storage` (`535/535`), `pack_unpack.*half*` (`4/4`), `NVK_DEBUG=sync`, `NVK_DEBUG=no_cbuf`, and basic SLM (`0/64` bad). Next step: isolate the failing `ncnn` compute shader (heavy spills + `workgroup_size=(4,4,1)`/`(8,8,4)` or `shared_size=4096` + `int8`/packed fp16).
 
 ### 12.4 What has already been ruled out (do not re-test)
 
@@ -1459,8 +1445,8 @@ Tracked here rather than bundling a separate `mesa/` tree inside `nouveau-dkms`:
 - [x] **Fix silent `job timeout` / `SCHED_ERROR 0d` on `dEQP-VK.draw.renderpass.indirect_draw.indexed_data_from_compute.indirect_draw_instanced.first_instance.triangle_list` (multi-test sequence)** — fixed in `0033-nouveau-nvk-fermi-sync-cb-selector.patch` (`1:26.3.2-2`).
   - **Root cause (`GF106M`)**: `NV9097` (`subch 0`) and `NV90C0` (`subch 1`) share `SET_CONSTANT_BUFFER_SELECTOR_{A,B,C}` (`0x2380..0x2388`), while `NV90C0 BIND_CONSTANT_BUFFER` (`0x1694`) requires a prior `NV90C0` write. Programming only `NV90C0` left stale selector state across 3D/compute transitions, causing `NegateData.comp` to skip negating `0x745000` (leaving `~indexCount = 0xFFFFFFFC` and hanging `DRAW_IND`).
   - **Fix (`0033`)**: On graphics queues, prime `NV90C0` with `dev->fermi_cb0_addr` + `WAIT_FOR_IDLE`, then write the target CB via `NV9097` + `WAIT_FOR_IDLE` before `NV90C0 BIND_CONSTANT_BUFFER`. (`dev->zero_page` at `0x1000` failed with `PAGE_NOT_PRESENT` at `0x0` after ~125–377 distinct binds; `dev->fermi_cb0_addr` passed `5,000/5,000` fresh pools and `50,000` dispatches.)
-  - **Follow-up (perf)**: Graphics-queue compute dispatches dropped from `~82k/71k disp/s` to `46.5k/40.2k disp/s` (`bench_compute_dispatch 10000`, clean release build) due to the two `WFI`s + subchannel switch per CB bind; compute-only queues are unaffected. In `1:26.3.2-3`, `0042` gated `INVALIDATE_SHADER_CACHES_NO_WFI` on `shader_changed || emitted_cbuf` (`43.3k` → `46.1k disp/s` `no_barrier`).
-  - **Follow-up (separate issue)**: `dEQP-VK.draw.dynamic_rendering.partial_secondary_cmd_buff.indirect_draw.*data_from_compute.*` still reports 8 non-hanging `Fail`s (`primary_cmd_buff` passes with zero hangs/faults).
+  - **Follow-up (perf)**: Graphics-queue compute dispatches dropped from `~82k/71k disp/s` to `46.5k/40.2k disp/s` (`bench_compute_dispatch 10000`, clean release build) due to the two `WFI`s + subchannel switch per CB bind; compute-only queues are unaffected. In `1:26.3.2-3`, `0042` gated `INVALIDATE_SHADER_CACHES_NO_WFI` on `shader_changed || emitted_cbuf` (`43.3k` → `46.1k disp/s` `no_barrier`). In `1:26.3.2-4`, **`0047-nouveau-nvk-fermi-dedupe-compute-root-desc.patch`** deduplicated unchanged `root` descriptor uploads inside `nvk_cmd_dispatch_fermi()` (letting `fermi_cb[0]` hit and skip `0033`'s two `WFI`s while retaining `WAIT_REF_COUNT(1)`): low clock **`156.5k–166.3k disp/s` `no_barrier` (`~3.16x`)** / **`123.4k–124.7k disp/s` `with_barrier` (`~2.66x`)** vs `51.5k`/`46.6k`; high clock **`379,016.7 disp/s` `no_barrier` (`26.38 ms`, `3.34x`)** / **`310,174.6 disp/s` `with_barrier` (`32.24 ms`, `2.98x`)** vs `113.3k`/`104.0k` (`validate = 256/256 PASS`).
+  - **Follow-up (secondary cmd buf) — [x] Fixed in `0045-nouveau-nvk-fermi-restore-cb0-execute-commands.patch`**: All 8 non-hanging `Fail`s in `dEQP-VK.draw.dynamic_rendering.partial_secondary_cmd_buff.indirect_draw.*data_from_compute.*` were caused by secondaries skipping `nvk_cmd_restore_fermi_cb0()` at begin; restoring draw CB0 around `nvk_CmdExecuteCommands()` fixes all 8 (`22/22` `partial_secondary_cmd_buff`, `44/44` full `dynamic_rendering.*indirect_draw.*data_from_compute.*`, `0` fail).
   - **Symptom (`GF106M`)**: Running `indirect_draw_instanced.first_instance.triangle_list` **alone** passes (`1/1` in `0.24s`). Running `dEQP-VK.draw.renderpass.indirect_draw.indexed_data_from_compute.*` sequentially passes the first 6 supported cases (`indirect_draw.*`, `indirect_draw_first_instance.*`), then hangs silently on `indirect_draw_instanced.first_instance.triangle_list` (`VK_ERROR_DEVICE_LOST at vktDrawIndirectTest.cpp:1460`, kernel `job timeout`, `nvkm_runl_preempt_wait` timeout, `fifo: SCHED_ERROR 0d`, zero `PGRAPH` traps).
   - **Bisection**: Confirmed pre-existing in `0001`–`0022` (`1:26.3.2-1` baseline) after reverting `0023`–`0032` (`run_deqp_tty.sh` reproduced the exact `13:35:54` channel 3 kill on `0001`–`0022`). Non-compute indirect draws (`dEQP-VK.draw.renderpass.indirect_draw.indexed.indirect_draw.*` `5/5`, `indexed.indirect_draw_instanced.*` `6/6`) and compute-only (`dEQP-VK.compute.pipeline.basic.*` `74/74`) pass.
   - **Root-cause narrowing**:

@@ -4,6 +4,46 @@ All notable changes to **vulkan-nouveau-aliveos** will be documented in this fil
 
 ---
 
+## [1:26.3.2-4] - 2026-12-28
+
+### Fermi Texture Limits, Multi-Sampler & Unnormalized Coords (`0043`–`0044`)
+- **`0043-nouveau-nvk-nak-fermi-tex-limits-and-tsc-slot.patch`** (`sm20.rs`, `nvk_cmd_buffer.c`, `nvk_cmd_dispatch.c`, `nvk_cmd_draw.c`, `nvk_physical_device.c`):
+  - Programs `NV9097_SET_BINDING_CONTROL_TEXTURE(0..4)` (`0x2200 + 0x10*i`) and `NV90C0_SET_BINDING_CONTROL_TEXTURE` (`0x0210`) to `__32` headers / `__16` samplers (`0x54`, matching Gallium `nvc0_screen.c`). Without this, the hardware reset default (`MAX_ACTIVE_HEADERS__4`) silently returned `(0, 0, 0, 0)` for every texture slot `>= 4` on both 3D and compute.
+  - Skips `BIND_TSC` for `slot >= 16` in `nvk_cmd_buffer_emit_bound_tex()` (preventing `DATA_ERROR 0x04 [INVALID_VALUE]` on `NV90C0` method `0x0228`) and advertises `max*Samplers = 16` on `cls_eng3d < KEPLER_A`.
+  - Encodes `idx` into bits `40..45` (`TSC` slot `s`) for `sm < 30 && idx < 16` in `SM20` `OpTex`/`OpTld4`/`OpTmml`/`OpTxd`/`OpTxq` (`nv50_ir_emit_nvc0.cpp:1366,1418`). Previously every texture on Fermi sampled with sampler slot `0`.
+- **`0044-nouveau-nvk-fermi-unnormalized-coords.patch`** (`nvk_device.h`, `nvk_sampler.c`, `nvk_cmd_buffer.{h,c}`, `nvk_cmd_dispatch.c`, `nvk_cmd_draw.c`, `nvk_nir_lower_descriptors.c`):
+  - Emulates `unnormalizedCoordinates = VK_TRUE` on Fermi (`< KEPLER_A`), whose `NV9097_TEXSAMP1` has no `FLOAT_COORD_NORMALIZATION` field and whose `TEXHEADV2_NORMALIZED_COORDS` is hardcoded `true`.
+  - Tracks unnormalized samplers in a 4096-bit device bitset (`fermi_unnorm_samplers`), publishes a per-stage 32-bit mask in root descriptor padding (`fermi_unnorm_tex_mask[6]`, no size change to `nvk_root_descriptor_table`), and scales 1D/2D coords (and `txd` gradients) by `1 / textureSize(tex, 0)` under a uniform `if` on the mask bit.
+- **Verification on `GF106` (`NVC3`)**:
+  - `test_12_3` (linear/optimal wide & odd textures, `lin_unnorm_220x220`, reuse loops, `imageStore`→sample, `multi16`, `multi32`): `0` failures (`multi16`/`multi32` zero `DATA_ERROR`s).
+  - `multi16` compute (array/separate, linear/optimal, `texelFetch` & `textureLod`): `16/64` → **`64/64` OK**; `frag16` 3D (`NV9097`): `4/16` → **`16/16` OK**.
+  - Distinct-sampler compute test (`NEAREST`/`CLAMP_TO_EDGE` vs `LINEAR`/`REPEAT`): **`PASS`** (all 4 samples exact).
+  - `vk_smoke`: `20/20` `PASS`, `1` skipped (`compute_fp16_ssbo`).
+  - `dEQP-VK`: `texture.filtering.unnormal.*` **`38/38`**, `texture.explicit_lod.2d.sizes.*nearest*` `126/126`, `texture.filtering.2d.formats.r16g16b16a16_sfloat.*` `6/6`, `texture.filtering.2d.sizes.128x128.*` `6/6`, `draw.renderpass.indirect_draw.*` `118/118`, `compute.pipeline.basic.*` `74/74`, `compute.pipeline.indirect_dispatch.*` `36/36`, `image.load_store.with_format.2d.*` `39/39` — zero failures, zero kernel errors.
+
+### Fermi Secondary CB0 Restore, Indirect Dispatch Sync & Root Desc Dedup (`0045`–`0047`)
+- **`0045-nouveau-nvk-fermi-restore-cb0-execute-commands.patch`** (`nvk_cmd_buffer.{h,c}`, `nvk_cmd_draw.c`):
+  - Exports `nvk_cmd_restore_fermi_cb0()`, restores draw CB0 in `nvk_CmdExecuteCommands()` on Fermi graphics queues when `fermi_cb0_dirty` is set (secondaries skip the begin restore and inherit the primary's live shared `NV9097`/`NV90C0` selector), and marks `fermi_cb0_dirty = true` afterwards.
+  - Fixes all 8 failures in `dEQP-VK.draw.dynamic_rendering.partial_secondary_cmd_buff.indirect_draw.*data_from_compute.*` (`22/22` supported `PASS`, `44/44` across all `dynamic_rendering.*indirect_draw.*data_from_compute.*`).
+- **`0046-nouveau-nvk-fermi-mark-cb0-dirty-dispatch-indirect.patch`** (`nvk_cmd_dispatch.c`):
+  - Marks `cmd->state.gfx.fermi_cb0_dirty = true` on Fermi graphics queues in `nvk_CmdDispatchIndirect2KHR()`. Previously, a 3D meta op (`copy_buffer_to_image` / `blit_image`) following an indirect dispatch skipped `nvk_cmd_restore_fermi_cb0()` and read `c[0][0x700]` out of bounds of the small compute root buffer (`0x100`/`0x800`), triggering `CCACHE [INTR LDCONST_OOB]` and `PAGE_NOT_PRESENT` READ at `0x0` (channel killed).
+  - Fixes `dEQP-VK.synchronization.op.single_queue.barrier.write_*compute_indirect*` (**`239/239`** `PASS`, `0` fail) and all `compute_indirect` cases in `dEQP-VK.synchronization.op.single_queue.*compute*` (**`982/982`** supported `PASS`, `1881` total `PASS`, `0` kernel faults; only 4 pre-existing `compute_multisample` `createComputePipelines: VK_ERROR_UNKNOWN` failures).
+- **`0047-nouveau-nvk-fermi-dedupe-compute-root-desc.patch`** (`nvk_cmd_buffer.h`, `nvk_cmd_dispatch.c`):
+  - Caches the last uploaded compute root descriptor snapshot and VA in `nvk_compute_state` (cleared by `memset` in `nvk_cmd_invalidate_compute_state()` and explicitly in `nvk_CmdDispatchIndirect2KHR()` because `NV9039` mutates `cs.group_count` on the GPU). Identical consecutive dispatches reuse the VA and hit `fermi_cb[0]`, skipping `0033`'s two `WAIT_FOR_IDLE`s (`NV90C0` + `NV9097`) and `INVALIDATE_SHADER_CACHES_NO_WFI(constant)`.
+  - **`WAIT_REF_COUNT(1)` is retained after `END_GRID`** (dropping it alongside root dedup allowed un-barriered consecutive dispatches to overlap in `bench_compute_dispatch`: `expected 256, got 2`).
+  - Measured on `GF106` (`bench_compute_dispatch 10000`, `validate = 256/256 PASS`): low clock `no_barrier` `51,512` → **`156,542–166,301 disp/s` (`~3.16x`, `194.13` → `60.13–63.88 ms`)** / `with_barrier` `46,610` → **`123,445–124,650 disp/s` (`~2.66x`, `214.55` → `80.22–81.01 ms`)**; high clock `no_barrier` `113.3k` → **`379,016.7 disp/s` (`26.38 ms`, `3.34x`)** / `with_barrier` `104.0k` → **`310,174.6 disp/s` (`32.24 ms`, `2.98x`)**.
+- **`realesrgan-ncnn-vulkan` re-test (`GF106`)**:
+  - Still reproduces the same pre-existing deterministic failure on `flat128.png` (`90,120,160`): `animevideov3-x4` `zero=72.8% center_mean=(22.7,13.5,29.3)` (identical to `1:26.3.2-3`); `x4plus` `zero=100%` (hit `job timeout` + `PAGE_NOT_PRESENT` READ at `0x1cdd000` / `0x1cac000` on channel 3). Confirmed via `NAK_DEBUG=print` that `animevideov3-x4` is **pure SSBO (`num_textures=0`, `num_images=0`)** with heavy register spills (`SLM size` up to `468`, `339` mem spills, `4096 B` shared); ruled out `16bit_storage` (`535/535`), `pack_unpack.*half*` (`4/4`), `NVK_DEBUG=sync`, `NVK_DEBUG=no_cbuf`, and basic SLM (`0/64` bad).
+- **Verification on `GF106` (`NVC3`)**:
+  - Full queue (`0001`–`0047`) applied cleanly with `--fuzz=0` on pristine `mesa-26.3.2`.
+  - `vk_smoke`: `20/20` `PASS`, `1` skipped; `test_12_3`: `0` fails; `bench_count 2000 1 1 1`: `PASS`.
+  - `dEQP-VK` (`0` fail): `texture.filtering.unnormal.*` `38/38`, `draw.dynamic_rendering.partial_secondary_cmd_buff.indirect_draw.*data_from_compute.*` **`22/22`**, `draw.dynamic_rendering.*indirect_draw.*data_from_compute.*` **`44/44`**, `draw.renderpass.indirect_draw.*data_from_compute.*` `23/23`, `draw.renderpass.vertex_attribute_divisor.*` **`128/128`**, `draw.renderpass.indexed_draw.*update_index_buffer_before_draw_16*` **`1/1`**, `draw.renderpass.instanced.*divisor_20*` **`144/144`**, `draw.renderpass.instanced.*line_list*` **`168/168`** (`984/984` partial), `image.load_store.with_format.3d.*` **`39/39`**, `image.atomic_operations.add.3d.*` **`8/8`**, `compute.pipeline.basic.*` `74/74`, `compute.pipeline.indirect_dispatch.*` `36/36`, `synchronization.op.single_queue.barrier.write_*compute_indirect*` **`239/239`**.
+
+### Packaging
+- `pkgrel` bumped (`1:26.3.2-3` -> `1:26.3.2-4`), `0043`–`0047` added to `source`, checksums and `.SRCINFO` updated.
+
+---
+
 ## [1:26.3.2-3] - 2026-12-27
 
 ### Merged / Rebased Changes (PRs `#11`–`#15`, `#18`)
