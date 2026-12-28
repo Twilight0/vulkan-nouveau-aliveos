@@ -135,7 +135,7 @@
  #include "nvk_entrypoints.h"
  #include "nvk_cmd_buffer.h"
  #include "nvk_device.h"
-@@ -4562,9 +4564,20 @@
+@@ -4581,9 +4583,20 @@
     }
  }
  
@@ -156,11 +156,10 @@
     /* Graphics flushes may rebind shared constant-buffer state on
      * Fermi; drop the compute CB binding cache. */
     cmd->state.cs.fermi_cb_cache_valid = false;
-@@ -4580,6 +4593,15 @@
- 
+@@ -4600,6 +4613,14 @@
     if (NAK_CAN_PRINTF)
        nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
-+
+ 
 +   if (frame_stats) {
 +      clock_gettime(CLOCK_MONOTONIC, &ts1);
 +      int64_t us64 = ((int64_t)ts1.tv_sec - (int64_t)ts0.tv_sec) * 1000000 +
