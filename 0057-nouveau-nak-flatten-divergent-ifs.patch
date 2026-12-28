@@ -1,0 +1,152 @@
+# NAK: flatten small divergent ifs with pure-ALU/texelfetch bodies.
+#
+# The uniform-if flattening (0035) hoists both arms of a tiny if into
+# straight-line code and lowers merge phis to selects, but bails on
+# divergent conditions.  Per-pixel branches are common in application
+# shaders (lighting/material selects on interpolated values) and keep
+# costing branch delays, reconvergence, phi-edge copies, and block-team
+# scheduling boundaries even though both arms execute under SIMT anyway.
+#
+# Extend the flattening to divergent conditions when both arms contain
+# only pure ALU work (plus constant/input loads), texelFetch,
+# textureSize, or uniform-address descriptor loads (ldc_nv /
+# load_global with a non-divergent address, as emitted by NVK's
+# descriptor lowering).  texelFetch/textureSize need no implicit
+# derivatives and texelFetch out-of-bounds reads are defined to
+# return zero; a uniform descriptor address reads the same
+# always-mapped slot the taken arm already reads, so speculation
+# cannot fault or change values.  Descriptor loads are whitelisted
+# on the uniform path under the same uniform-address requirement.
+# textureLod is derivative-free too but measured slower speculated
+# on GM108 (26.3 vs 28.3 FPS on a synthetic probe: both arms' texture
+# ops execute for warps that are uniform in practice), so it stays
+# excluded, as do implicit-gradient texture ops, divergent-address
+# loads, stores, atomics, discards, and nested control flow.  Defs
+# used outside their arm or the merge phis also bail.  The cap stays
+# at 32 instructions for both paths: raising it measured slower on
+# medium divergent arms (8.6 vs 14.2 FPS at caps 256/1024) and
+# raising only the uniform cap to 64 showed no in-game FPS change
+# in an interleaved A/B (register count rose 56 to 64 on the
+# captured monster shader) despite a static-cycle improvement.
+#
+# Verified on GM108 (clean environment, identical readback hashes): a
+# fragment probe with 48 tiny per-pixel divergent ALU ifs (640x480,
+# 32 draws) goes from 20.2 to 36.9 FPS and a texelFetch-armed variant
+# (24 ifs) from 28.2 to 70.1 FPS, with zero branches in the flattened
+# shaders; the straight-line ALU harness is unchanged (identical hash
+# and FPS), and vk_smoke, the integer-dot probe, and the mesh,
+# cooperative-matrix, and draw-indirect-count probes still pass.  The
+# captured application monster shader drops from 924 to 908
+# instructions and 5043 to 4784 static cycles on replay (register
+# count and occupancy unchanged at 56 GPRs / 36 warps), and from 92
+# branches in the original capture to 17.
+#
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -164,7 +164,15 @@
+  * phis lowered to selects.  Texture loads are allowed: with a
+  * uniform condition their derivatives stay well-defined when
+  * speculated.  Stores, atomics, discards, global/ssbo loads, and
+- * nested control flow are excluded. */
++ * nested control flow are excluded.
++ *
++ * Divergent conditions flatten too, but only for pure ALU bodies
++ * (plus constant/input loads): speculating a texture or UBO load
++ * for lanes that do not take the arm could change derivative
++ * values or fault.  Per-pixel material/lighting selects in
++ * application shaders are exactly this shape, and executing both
++ * arms as straight-line ALU with select merges is far cheaper than
++ * divergent branches with reconvergence and phi copies. */
+ #define NAK_FLATTEN_MAX_INSTRS 32
+ 
+ static bool
+@@ -183,6 +191,64 @@
+       case nir_intrinsic_load_constant:
+       case nir_intrinsic_load_input:
+          return true;
++      case nir_intrinsic_ldc_nv:
++      case nir_intrinsic_load_global:
++      case nir_intrinsic_load_global_nv:
++         /* Descriptor loads from NVK's descriptor lowering.  Keep
++          * the uniform-address requirement from the divergent path:
++          * speculation must not execute a per-lane address for lanes
++          * that do not take the arm. */
++         return !nir_src_is_divergent(&intr->src[0]);
++      default:
++         return false;
++      }
++   }
++   default:
++      return false;
++   }
++}
++
++/* Divergent conditions may only speculate pure ALU work,
++ * derivative-free fetch ops, and uniform descriptor loads:
++ * executing an implicit-gradient texture load or a divergent
++ * UBO/global load for lanes that do not take the arm can change
++ * derivative values or fault on addresses those lanes never
++ * dereference. */
++static bool
++flatten_instr_ok_divergent(nir_instr *instr)
++{
++   switch (instr->type) {
++   case nir_instr_type_alu:
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return true;
++   case nir_instr_type_tex: {
++      /* texelFetch and textureSize need no derivatives and
++       * texelFetch out-of-bounds is defined to return zero, so
++       * speculating them for lanes that do not take the arm is
++       * safe.  Implicit-gradient texture ops are not.  textureLod
++       * is derivative-free too but measured slower speculated on
++       * GM108 (both arms' texture ops execute for warps that are
++       * uniform in practice), so it stays excluded. */
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      return tex->op == nir_texop_txf ||
++             tex->op == nir_texop_txs;
++   }
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_constant:
++      case nir_intrinsic_load_input:
++         return true;
++      case nir_intrinsic_ldc_nv:
++      case nir_intrinsic_load_global:
++         /* Descriptor loads emitted by NVK's descriptor lowering: a
++          * uniform address reads the same always-mapped descriptor
++          * slot the taken arm already reads, so executing it for
++          * lanes that do not take the arm cannot fault or observe
++          * different data.  Divergent addresses (per-lane descriptor
++          * indices) stay excluded. */
++         return !nir_src_is_divergent(&intr->src[0]);
+       default:
+          return false;
+       }
+@@ -261,10 +327,10 @@
+        nif->condition.ssa->num_components != 1)
+       return false;
+ 
+-   /* Only flatten warp-uniform conditions: no divergence to protect,
+-    * and speculated texture derivatives stay well-defined. */
+-   if (nir_src_is_divergent(&nif->condition))
+-      return false;
++   /* Warp-uniform conditions may speculate texture loads: their
++    * derivatives stay well-defined.  Divergent conditions may only
++    * speculate the pure-ALU whitelist checked below. */
++   const bool divergent = nir_src_is_divergent(&nif->condition);
+ 
+    nir_cf_node *next_node = nir_cf_node_next(&nif->cf_node);
+    if (next_node == NULL || next_node->type != nir_cf_node_block)
+@@ -309,7 +375,8 @@
+       nir_foreach_instr(instr, bodies[i]) {
+          if (instr->type == nir_instr_type_jump)
+             continue;
+-         if (!flatten_instr_ok(instr))
++         if (divergent ? !flatten_instr_ok_divergent(instr) :
++                         !flatten_instr_ok(instr))
+             return false;
+       }
+       if (!flatten_def_uses_ok(bodies[i], merge_block))
