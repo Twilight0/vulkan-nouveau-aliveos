@@ -1,0 +1,107 @@
+; Mesh shader exercising partial mesh output stores: 4 threads,
+; triangle (0,1,2), position + color(location 0),
+; SetMeshOutputsEXT(3,1).  Every thread stores a full base color
+; (0.2,0.4,0.6,1.0), a release barrier flushes that store, then
+; components 0 and 1 are overwritten with 0.5 and 0.8.  The
+; component stores combine into a partial vec4 store, so the
+; unwritten components 2 and 3 must be read-modify-written from
+; the base color; the host checks the center pixel is
+; (0.5,0.8,0.6,1.0).
+; Hand-written because the system glslang segfaults on mesh shaders.
+               OpCapability Shader
+               OpCapability MeshShadingEXT
+               OpExtension "SPV_EXT_mesh_shader"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint MeshEXT %main "main" %gid %wgid %outPos %outColor %outIdx
+               OpExecutionMode %main LocalSize 4 1 1
+               OpExecutionMode %main OutputVertices 4
+               OpExecutionMode %main OutputPrimitivesEXT 2
+               OpExecutionMode %main OutputTrianglesEXT
+               OpSource GLSL 450
+               OpName %main "main"
+               OpName %gid "gl_LocalInvocationID"
+               OpName %wgid "gl_WorkGroupID"
+               OpName %outPos "gl_MeshPerVertexEXT"
+               OpName %outColor "outColor"
+               OpName %PV "gl_PerVertex"
+               OpMemberName %PV 0 "gl_Position"
+               OpName %outIdx "gl_PrimitiveTriangleIndicesEXT"
+               OpDecorate %gid BuiltIn LocalInvocationId
+               OpDecorate %wgid BuiltIn WorkgroupId
+               OpMemberDecorate %PV 0 BuiltIn Position
+               OpDecorate %outColor Location 0
+               OpDecorate %outIdx BuiltIn PrimitiveTriangleIndicesEXT
+       %void = OpTypeVoid
+       %bool = OpTypeBool
+       %int = OpTypeInt 32 1
+       %uint = OpTypeInt 32 0
+     %float = OpTypeFloat 32
+       %v2uint = OpTypeVector %uint 2
+       %v3uint = OpTypeVector %uint 3
+       %v3int = OpTypeVector %int 3
+      %v4float = OpTypeVector %float 4
+%ptrInputv3uint = OpTypePointer Input %v3uint
+%ptrInputv3int = OpTypePointer Input %v3int
+       %PV = OpTypeStruct %v4float
+      %c4 = OpConstant %uint 4
+      %c1 = OpConstant %uint 1
+      %c3 = OpConstant %uint 3
+     %arrPV = OpTypeArray %PV %c4
+    %arrCol = OpTypeArray %v4float %c4
+     %arrIdx = OpTypeArray %v3uint %c1
+%ptrOutputPV = OpTypePointer Output %PV
+%ptrOutputVec4 = OpTypePointer Output %v4float
+%ptrOutputFloat = OpTypePointer Output %float
+%ptrOutputArrPV = OpTypePointer Output %arrPV
+%ptrOutputCol = OpTypePointer Output %v4float
+%ptrOutputArrCol = OpTypePointer Output %arrCol
+%ptrOutputIdx = OpTypePointer Output %v3uint
+%ptrOutputArrIdx = OpTypePointer Output %arrIdx
+     %float_0 = OpConstant %float 0
+     %float_1 = OpConstant %float 1
+     %float_02 = OpConstant %float 0.2
+     %float_04 = OpConstant %float 0.4
+     %float_06 = OpConstant %float 0.6
+     %float_05 = OpConstant %float 0.5
+     %float_08 = OpConstant %float 0.8
+       %c0 = OpConstant %uint 0
+       %c2 = OpConstant %uint 2
+       %ci0 = OpConstant %int 0
+       %ci1 = OpConstant %int 1
+       %ci2 = OpConstant %int 2
+       %ci3 = OpConstant %int 3
+       %ci8 = OpConstant %int 8
+      %true = OpConstantTrue %bool
+       %gid = OpVariable %ptrInputv3uint Input
+      %wgid = OpVariable %ptrInputv3uint Input
+    %outPos = OpVariable %ptrOutputArrPV Output
+  %outColor = OpVariable %ptrOutputArrCol Output
+    %outIdx = OpVariable %ptrOutputArrIdx Output
+         %fn = OpTypeFunction %void
+       %main = OpFunction %void None %fn
+ %mainentry = OpLabel
+         %glid = OpLoad %v3uint %gid
+          %tid = OpCompositeExtract %uint %glid 0
+        %tidf = OpConvertUToF %float %tid
+         %sxf = OpFMul %float %tidf %float_05
+         %xoff = OpFSub %float %sxf %float_05
+          %is0 = OpIEqual %bool %tid %c0
+          %yval = OpSelect %float %is0 %float_05 %float_0
+      %pos = OpCompositeConstruct %v4float %xoff %yval %float_0 %float_1
+       %pv0 = OpAccessChain %ptrOutputVec4 %outPos %tid %ci0
+            OpStore %pv0 %pos
+        %base = OpCompositeConstruct %v4float %float_02 %float_04 %float_06 %float_1
+        %bptr = OpAccessChain %ptrOutputCol %outColor %tid
+            OpStore %bptr %base
+            OpControlBarrier %c3 %c3 %ci8
+       %c0ptr = OpAccessChain %ptrOutputFloat %outColor %tid %ci0
+            OpStore %c0ptr %float_05
+       %c1ptr = OpAccessChain %ptrOutputFloat %outColor %tid %ci1
+            OpStore %c1ptr %float_08
+            OpControlBarrier %c3 %c3 %ci0
+     %idxv = OpCompositeConstruct %v3uint %c0 %c1 %c2
+   %iptr = OpAccessChain %ptrOutputIdx %outIdx %c0
+            OpStore %iptr %idxv
+             OpSetMeshOutputsEXT %c3 %c1
+               OpReturn
+               OpFunctionEnd
