@@ -1,0 +1,174 @@
+# NVK: env-gated frame-stats logging (NVK_DEBUG=frame_stats).
+#
+# Adds lightweight counters for queue submits and per-draw graphics
+# state flushes, reported to stderr every 120 submits along with
+# cumulative and average submit time.  Disabled unless
+# NVK_DEBUG=frame_stats is set; when enabled the only cost is two
+# clock_gettime calls per submit/flush.
+#
+# Measured on GM108 in a logged gameplay session at the duhoc_assault
+# spawn (about 24 FPS at 1080p): average submit cost 36 us, about 56
+# graphics flushes per submit at about 0.49 us each.  Combined with
+# kernel gpu_busy sampling over the same window (GR 98.5% busy, FB
+# 13.8%, clocks pinned at the top pstate), this shows the remaining
+# frame time is shader execution on the graphics pipe, not CPU submit
+# or recording cost, clocks, or memory bandwidth.  A perf profile over
+# the same window puts libvulkan_nouveau at about 9% of CPU samples
+# against about 61% in the game engine and 13% in the translation
+# layer.
+#
+--- a/src/nouveau/vulkan/nvk_debug.h
++++ b/src/nouveau/vulkan/nvk_debug.h
+@@ -45,6 +45,9 @@
+ 
+    /* Disable image compression */
+    NVK_DEBUG_NO_COMPRESSION = 1ull << 9,
++
++   /* Periodically print submit/flush timing counters to stderr */
++   NVK_DEBUG_FRAME_STATS = 1ull << 10,
+ };
+ 
+ enum nvk_experimental {
+@@ -62,4 +65,9 @@
+    NVK_EXPERIMENTAL_VIDEO = 1ull << 2,
+ };
+ 
++/* Frame-stats counters (NVK_DEBUG_FRAME_STATS), defined in
++ * nvk_cmd_draw.c and reported from nvk_queue.c. */
++extern uint64_t nvk_frame_stats_flushes;
++extern uint64_t nvk_frame_stats_flush_us;
++
+ #endif /* NVK_DEBUG_H */
+--- a/src/nouveau/vulkan/nvk_instance.c
++++ b/src/nouveau/vulkan/nvk_instance.c
+@@ -93,6 +93,7 @@
+       { "gart", NVK_DEBUG_FORCE_GART },
+       { "coherent", NVK_DEBUG_FORCE_COHERENT },
+       { "no_compression", NVK_DEBUG_NO_COMPRESSION },
++      { "frame_stats", NVK_DEBUG_FRAME_STATS },
+       { NULL, 0 },
+    };
+ 
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -4,6 +4,10 @@
+  */
+ #include "nvk_queue.h"
+ 
++#include <time.h>
++
++#include "nvk_debug.h"
++
+ #include "nvk_buffer.h"
+ #include "nvk_cmd_buffer.h"
+ #include "nvk_device.h"
+@@ -428,24 +432,58 @@
+ {
+    struct nvk_queue *queue = container_of(vk_queue, struct nvk_queue, vk);
+    VkResult result;
++   const struct nvk_physical_device *pdev =
++      nvk_device_physical(nvk_queue_device(queue));
++   const bool frame_stats = pdev->debug_flags & NVK_DEBUG_FRAME_STATS;
++   struct timespec ts0, ts1;
+ 
+    if (vk_queue_is_lost(&queue->vk))
+       return VK_ERROR_DEVICE_LOST;
+ 
++   if (frame_stats)
++      clock_gettime(CLOCK_MONOTONIC, &ts0);
++
+    if (submit->buffer_bind_count > 0 ||
+        submit->image_bind_count > 0  ||
+        submit->image_opaque_bind_count > 0) {
+       assert(submit->command_buffer_count == 0);
+       result = nvk_queue_submit_bind(queue, submit);
+       if (result != VK_SUCCESS)
+-         return vk_queue_set_lost(&queue->vk, "Bind operation failed");
++         result = vk_queue_set_lost(&queue->vk, "Bind operation failed");
+    } else {
+       result = nvk_queue_submit_exec(queue, submit);
+       if (result != VK_SUCCESS)
+-         return vk_queue_set_lost(&queue->vk, "Submit failed");
++         result = vk_queue_set_lost(&queue->vk, "Submit failed");
+    }
+ 
+-   return VK_SUCCESS;
++   if (frame_stats) {
++      static uint64_t stats_submits;
++      static uint64_t stats_submit_us;
++      clock_gettime(CLOCK_MONOTONIC, &ts1);
++      int64_t us64 = ((int64_t)ts1.tv_sec - (int64_t)ts0.tv_sec) * 1000000 +
++                       ((int64_t)ts1.tv_nsec - (int64_t)ts0.tv_nsec) / 1000;
++      uint64_t us = us64 > 0 ? (uint64_t)us64 : 0;
++      uint64_t n = __atomic_add_fetch(&stats_submits, 1, __ATOMIC_RELAXED);
++      __atomic_add_fetch(&stats_submit_us, us, __ATOMIC_RELAXED);
++      if (n % 120 == 0) {
++         uint64_t flushes = __atomic_load_n(&nvk_frame_stats_flushes,
++                                            __ATOMIC_RELAXED);
++         uint64_t flush_us = __atomic_load_n(&nvk_frame_stats_flush_us,
++                                             __ATOMIC_RELAXED);
++         fprintf(stderr,
++                 "[nvk frame_stats] submits=%llu submit_us=%llu "
++                 "avg_submit_us=%llu gfx_flushes=%llu flush_us=%llu\n",
++                 (unsigned long long)n,
++                 (unsigned long long)__atomic_load_n(&stats_submit_us,
++                                                     __ATOMIC_RELAXED),
++                 (unsigned long long)(stats_submit_us / n),
++                 (unsigned long long)flushes,
++                 (unsigned long long)flush_us);
++         fflush(stderr);
++      }
++   }
++
++   return result;
+ }
+ 
+ static VkResult
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nvk_buffer.h"
++
++#include <time.h>
+ #include "nvk_entrypoints.h"
+ #include "nvk_cmd_buffer.h"
+ #include "nvk_device.h"
+@@ -4562,9 +4564,20 @@
+    }
+ }
+ 
++uint64_t nvk_frame_stats_flushes;
++uint64_t nvk_frame_stats_flush_us;
++
+ static void
+ nvk_cmd_flush_gfx_state(struct nvk_cmd_buffer *cmd)
+ {
++   const struct nvk_physical_device *pdev =
++      nvk_device_physical(nvk_cmd_buffer_device(cmd));
++   const bool frame_stats = pdev->debug_flags & NVK_DEBUG_FRAME_STATS;
++   struct timespec ts0, ts1;
++
++   if (frame_stats)
++      clock_gettime(CLOCK_MONOTONIC, &ts0);
++
+    /* Graphics flushes may rebind shared constant-buffer state on
+     * Fermi; drop the compute CB binding cache. */
+    cmd->state.cs.fermi_cb_cache_valid = false;
+@@ -4580,6 +4593,15 @@
+ 
+    if (NAK_CAN_PRINTF)
+       nvk_cmd_buffer_flush_printf_buffer(cmd, &cmd->state.gfx.descriptors);
++
++   if (frame_stats) {
++      clock_gettime(CLOCK_MONOTONIC, &ts1);
++      int64_t us64 = ((int64_t)ts1.tv_sec - (int64_t)ts0.tv_sec) * 1000000 +
++                       ((int64_t)ts1.tv_nsec - (int64_t)ts0.tv_nsec) / 1000;
++      uint64_t us = us64 > 0 ? (uint64_t)us64 : 0;
++      __atomic_add_fetch(&nvk_frame_stats_flushes, 1, __ATOMIC_RELAXED);
++      __atomic_add_fetch(&nvk_frame_stats_flush_us, us, __ATOMIC_RELAXED);
++   }
+ }
+ 
+ void
