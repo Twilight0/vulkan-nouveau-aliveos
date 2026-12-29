@@ -25,6 +25,7 @@ SPV_HEADERS = \
 	shaders/sampler_lod.vert.spv.h \
 	shaders/sampler_lod.frag.spv.h \
 	shaders/comp_fp16_fetch.comp.spv.h \
+	shaders/comp_fp16_fetch_wide.comp.spv.h \
 	shaders/comp_fp16_fetch_fixed.comp.spv.h \
 	shaders/comp_globalid.comp.spv.h \
 	shaders/comp_fp16_ssbo.comp.spv.h
