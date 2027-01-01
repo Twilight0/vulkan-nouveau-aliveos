@@ -1,0 +1,36 @@
+# NVK: link Maxwell 1 stages instead of isolated GPL shader libraries.
+#
+# Advertising graphicsPipelineLibraryIndependentInterpolationDecoration lets
+# clients compile vertex and fragment shader libraries in isolation.  Those
+# single-stage compilations skip nir_opt_varyings inter-stage linking, so
+# varying cleanup and the no_signed_zero propagation to vertex outputs never
+# happen.  Report the property false on Maxwell 1 so clients fall back to
+# monolithic pipelines where the stages are linked.
+#
+# With all vertex outputs marked no_signed_zero (the effect of linking), the
+# captured shader corpus vertex stage drops from 58,503 -> 44,562
+# instructions (-23.8%) and 306,320 -> 237,547 static cycles (-22.5%), with
+# no shader worse in instructions or cycles.
+#
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -1251,9 +1251,17 @@
+       /* VK_EXT_extended_dynamic_state3 */
+       .dynamicPrimitiveTopologyUnrestricted = true,
+ 
+-      /* VK_EXT_graphics_pipeline_library */
++      /* VK_EXT_graphics_pipeline_library
++       *
++       * On Maxwell 1, advertising independent interpolation decoration makes
++       * clients compile vertex and fragment shader libraries in isolation,
++       * which prevents NAK from linking the stages and optimizing their
++       * varying interface.  Leave the property false so those clients use
++       * monolithic pipelines instead, where the stages are linked.
++       */
+       .graphicsPipelineLibraryFastLinking = true,
+-      .graphicsPipelineLibraryIndependentInterpolationDecoration = true,
++      .graphicsPipelineLibraryIndependentInterpolationDecoration =
++         info->cls_eng3d != MAXWELL_A,
+ 
+       /* VK_KHR_maintenance7 */
+       .robustFragmentShadingRateAttachmentAccess = false,

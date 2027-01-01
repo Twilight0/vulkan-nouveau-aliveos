@@ -1,0 +1,131 @@
+# NAK/NVK: preserve no_signed_zero through I/O lowering.
+#
+# NAK lowers store_output and the fragment inputs to NVK's custom I/O
+# intrinsics before running nir_opt_fp_math_ctrl, so the signed-zero
+# information computed by nir_opt_varyings was lost and guarded multiplies
+# kept their feq/bcsel sequence instead of collapsing to fmulz/ffmaz.  Run
+# nir_opt_fp_math_ctrl once before the I/O lowering so the flags are cleared
+# before the algebraic pass rewrites the guards.  The late call remains for
+# instructions created by the lowering.
+#
+# NVK also marks fragment color output stores no_signed_zero when the
+# attachment format cannot represent a signed zero (matching RADV).
+#
+# Replay of a captured shader corpus: total 101,636 -> 98,358 instructions
+# (-3.2%), 570,598 -> 553,503 static cycles (-3.0%), 61 shaders improved and
+# none worse, one shader drops 32 -> 24 GPRs, no spills.
+#
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -1854,6 +1854,11 @@
+    /* system value lowering can leave constant address chains around */
+    OPT(nir, nir_opt_constant_folding);
+ 
++   /* Run this before lowering I/O to NVK's custom I/O intrinsics so that
++    * the no_signed_zero information attached to store_output survives.
++    * It also runs again below for instructions created by the lowering. */
++   OPT(nir, nir_opt_fp_math_ctrl);
++
+    switch (nir->info.stage) {
+    case MESA_SHADER_VERTEX:
+    case MESA_SHADER_TESS_CTRL:
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -20,6 +20,7 @@
+ #include "vk_nir_convert_ycbcr.h"
+ #include "vk_pipeline.h"
+ #include "vk_pipeline_layout.h"
++#include "vk_format.h"
+ #include "vk_shader_module.h"
+ #include "vk_ycbcr_conversion.h"
+ 
+@@ -1296,6 +1297,79 @@
+    } while (progress);
+ }
+ 
++/* Whether a color attachment format can't distinguish -0.0 from +0.0. */
++static bool
++nvk_format_ignores_signed_zero(VkFormat format)
++{
++   if (format == VK_FORMAT_UNDEFINED)
++      return false;
++
++   const struct util_format_description *desc = vk_format_description(format);
++
++   /* Unsigned float formats don't have a signed zero. */
++   if (desc->format == PIPE_FORMAT_R11G11B10_FLOAT ||
++       desc->format == PIPE_FORMAT_R9G9B9E5_FLOAT)
++      return true;
++
++   for (unsigned i = 0; i < desc->nr_channels; i++) {
++      if (desc->channel[i].pure_integer ||
++          desc->channel[i].type == UTIL_FORMAT_TYPE_FLOAT)
++         return false;
++   }
++
++   return true;
++}
++
++static void
++nvk_mark_fs_outputs_no_signed_zero(nir_shader *nir,
++                                   const struct vk_graphics_pipeline_state *state)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT || state == NULL ||
++       state->rp == NULL ||
++       !vk_render_pass_state_has_attachment_info(state->rp) ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP))
++      return;
++
++   uint32_t nsz_mask = 0;
++   const unsigned att_count =
++      MIN2(state->rp->color_attachment_count, MESA_VK_MAX_COLOR_ATTACHMENTS);
++   for (unsigned a = 0; a < att_count; a++) {
++      const VkFormat format = state->rp->color_attachment_formats[a];
++      if (!nvk_format_ignores_signed_zero(format))
++         continue;
++
++      const uint8_t loc = state->cal != NULL ? state->cal->color_map[a] : a;
++      if (loc != MESA_VK_ATTACHMENT_UNUSED &&
++          loc < MESA_VK_MAX_COLOR_ATTACHMENTS)
++         nsz_mask |= BITFIELD_BIT(loc);
++   }
++
++   if (nsz_mask == 0)
++      return;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_store_output)
++               continue;
++
++            nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
++            int color_idx = mesa_frag_result_get_color_index(sem.location);
++            if (color_idx < 0 || color_idx >= MESA_VK_MAX_COLOR_ATTACHMENTS ||
++                !(nsz_mask & BITFIELD_BIT(color_idx)) || sem.no_signed_zero)
++               continue;
++
++            sem.no_signed_zero = 1;
++            nir_intrinsic_set_io_semantics(intr, sem);
++         }
++      }
++   }
++}
++
+ static VkResult
+ nvk_compile_shaders(struct vk_device *vk_dev,
+                     uint32_t shader_count,
+@@ -1355,6 +1429,9 @@
+       shaders[i] = nir;
+    }
+ 
++   for (uint32_t i = 0; i < shader_count; i++)
++      nvk_mark_fs_outputs_no_signed_zero(shaders[i], state);
++
+    nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
+                          nir_opts, NULL);
+ 
