@@ -19,7 +19,8 @@
 # driver caps itself at 8 color + 4 depth entries and silently falls back to
 # the normal clear when the kernel reports ENOSPC/EINVAL.
 #
-# All 19 color formats accepted by FERMI_A_ZBC_COLOR are mapped from Vulkan:
+# All 17 format-specific FERMI_A_ZBC_COLOR entries (plus the kernel's two
+# generic ZERO/UNORM_ONE defaults) are mapped from Vulkan:
 # - 0x04 RF32_GF32_BF32_AF32:          R32G32B32A32_SFLOAT
 # - 0x08 R16_G16_B16_A16:               R16G16B16A16_UNORM
 # - 0x0c RN16_GN16_BN16_AN16:           R16G16B16A16_SNORM
@@ -31,10 +32,10 @@
 # - 0x20 A2B10G10R10:                   A2B10G10R10_UNORM_PACK32
 # - 0x24 AU2BU10GU10RU10:               A2B10G10R10_UINT_PACK32
 # - 0x28 A8B8G8R8:                      R8G8B8A8_UNORM, A8B8G8R8_UNORM_PACK32
-# - 0x2c A8BL8GL8RL8:                   R8G8B8A8_SRGB
-# - 0x30 AN8BN8GN8RN8:                  R8G8B8A8_SNORM
-# - 0x34 AS8BS8GS8RS8:                  R8G8B8A8_SINT
-# - 0x38 AU8BU8GU8RU8:                  R8G8B8A8_UINT
+# - 0x2c A8BL8GL8RL8:                   R8G8B8A8_SRGB, A8B8G8R8_SRGB_PACK32
+# - 0x30 AN8BN8GN8RN8:                  R8G8B8A8_SNORM, A8B8G8R8_SNORM_PACK32
+# - 0x34 AS8BS8GS8RS8:                  R8G8B8A8_SINT, A8B8G8R8_SINT_PACK32
+# - 0x38 AU8BU8GU8RU8:                  R8G8B8A8_UINT, A8B8G8R8_UINT_PACK32
 # - 0x3c A2R10G10B10:                   A2R10G10B10_UNORM_PACK32
 # - 0x40 BF10GF11RF11:                  B10G11R11_UFLOAT_PACK32
 # ds[0..3] is always the raw clear-color words (f32 bits for float formats,
@@ -338,7 +339,7 @@
 
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
-@@ -224,6 +224,513 @@
+@@ -224,6 +224,518 @@
     add_entrypoints(&b, &vk_common_device_entrypoints, NVK_DISPATCH_TABLE_COUNT);
  }
  
@@ -662,8 +663,10 @@
 +   }
 +   case VK_FORMAT_R8G8B8A8_UNORM:
 +   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
-+   case VK_FORMAT_R8G8B8A8_SRGB: {
-+      const bool srgb = format == VK_FORMAT_R8G8B8A8_SRGB;
++   case VK_FORMAT_R8G8B8A8_SRGB:
++   case VK_FORMAT_A8B8G8R8_SRGB_PACK32: {
++      const bool srgb = format == VK_FORMAT_R8G8B8A8_SRGB ||
++                         format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
 +      zbc_format = srgb ? 0x2c : 0x28; /* A8BL8GL8RL8 / A8B8G8R8 */
 +      const uint32_t r = srgb ? nvk_zbc_srgb8(color->float32[0]) :
 +                                 nvk_zbc_unorm(color->float32[0], 8);
@@ -703,7 +706,8 @@
 +      l2[0] = b | (g << 10) | (r << 20) | (a << 30);
 +      break;
 +   }
-+   case VK_FORMAT_R8G8B8A8_SNORM: {
++   case VK_FORMAT_R8G8B8A8_SNORM:
++   case VK_FORMAT_A8B8G8R8_SNORM_PACK32: {
 +      zbc_format = 0x30; /* FERMI_A_ZBC_COLOR_V0_FMT_AN8BN8GN8RN8 */
 +      const uint32_t r = (uint8_t)nvk_zbc_snorm(color->float32[0], 8);
 +      const uint32_t g = (uint8_t)nvk_zbc_snorm(color->float32[1], 8);
@@ -712,7 +716,8 @@
 +      l2[0] = r | (g << 8) | (b << 16) | (a << 24);
 +      break;
 +   }
-+   case VK_FORMAT_R8G8B8A8_SINT: {
++   case VK_FORMAT_R8G8B8A8_SINT:
++   case VK_FORMAT_A8B8G8R8_SINT_PACK32: {
 +      zbc_format = 0x34; /* FERMI_A_ZBC_COLOR_V0_FMT_AS8BS8GS8RS8 */
 +      const uint32_t r = (uint8_t)nvk_zbc_sat_s32(color->int32[0], -128, 127);
 +      const uint32_t g = (uint8_t)nvk_zbc_sat_s32(color->int32[1], -128, 127);
@@ -721,7 +726,8 @@
 +      l2[0] = r | (g << 8) | (b << 16) | (a << 24);
 +      break;
 +   }
-+   case VK_FORMAT_R8G8B8A8_UINT: {
++   case VK_FORMAT_R8G8B8A8_UINT:
++   case VK_FORMAT_A8B8G8R8_UINT_PACK32: {
 +      zbc_format = 0x38; /* FERMI_A_ZBC_COLOR_V0_FMT_AU8BU8GU8RU8 */
 +      const uint32_t r = nvk_zbc_sat_u32(color->uint32[0], 255);
 +      const uint32_t g = nvk_zbc_sat_u32(color->uint32[1], 255);
@@ -852,7 +858,7 @@
  VKAPI_ATTR VkResult VKAPI_CALL
  nvk_CreateDevice(VkPhysicalDevice physicalDevice,
                   const VkDeviceCreateInfo *pCreateInfo,
-@@ -239,6 +746,8 @@
+@@ -239,6 +751,8 @@
     if (!dev)
        return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
  
@@ -861,7 +867,7 @@
     result = vk_device_init(&dev->vk, &pdev->vk, NULL, pCreateInfo, pAllocator);
     if (result != VK_SUCCESS)
        goto fail_alloc;
-@@ -433,6 +942,7 @@
+@@ -433,6 +947,7 @@
  fail_init:
     vk_device_finish(&dev->vk);
  fail_alloc:
@@ -869,7 +875,7 @@
     vk_free(&dev->vk.alloc, dev);
     return result;
  }
-@@ -492,6 +1002,7 @@
+@@ -492,6 +1007,7 @@
        nvkmd_dev_destroy(dev->nvkmd);
     }
  
