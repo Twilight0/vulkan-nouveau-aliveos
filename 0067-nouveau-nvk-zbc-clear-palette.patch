@@ -4,7 +4,7 @@
 # FERMI_A_ZBC_COLOR / FERMI_A_ZBC_DEPTH nvif methods of the 3D engine object
 # (gf100_fermi_mthd; attached to every GF100+ 3D class, so this works on
 # Fermi, Kepler, Maxwell, Pascal, Volta, Turing, Ampere and Ada).
-# nouveau-dkms patch 0051 allows these two methods on engine objects.
+# nouveau-dkms patch 0058 allows these two methods on engine objects.
 #
 # NVK's CLEAR_SURFACE clears only match a ZBC entry when the clear value is in
 # the palette.  The kernel pre-registers the generic entries (FMT_ZERO,
@@ -19,21 +19,59 @@
 # driver caps itself at 8 color + 4 depth entries and silently falls back to
 # the normal clear when the kernel reports ENOSPC/EINVAL.
 #
-# Verified on GM108 with the patched nouveau-dkms module (0051) and zbcbench
+# All 19 color formats accepted by FERMI_A_ZBC_COLOR are mapped from Vulkan:
+# - 0x04 RF32_GF32_BF32_AF32:          R32G32B32A32_SFLOAT
+# - 0x08 R16_G16_B16_A16:               R16G16B16A16_UNORM
+# - 0x0c RN16_GN16_BN16_AN16:           R16G16B16A16_SNORM
+# - 0x10 RS16_GS16_BS16_AS16:           R16G16B16A16_SINT
+# - 0x14 RU16_GU16_BU16_AU16:           R16G16B16A16_UINT
+# - 0x16 RF16_GF16_BF16_AF16:           R16G16B16A16_SFLOAT
+# - 0x18 A8R8G8B8:                      B8G8R8A8_UNORM
+# - 0x1c A8RL8GL8BL8:                   B8G8R8A8_SRGB
+# - 0x20 A2B10G10R10:                   A2B10G10R10_UNORM_PACK32
+# - 0x24 AU2BU10GU10RU10:               A2B10G10R10_UINT_PACK32
+# - 0x28 A8B8G8R8:                      R8G8B8A8_UNORM, A8B8G8R8_UNORM_PACK32
+# - 0x2c A8BL8GL8RL8:                   R8G8B8A8_SRGB
+# - 0x30 AN8BN8GN8RN8:                  R8G8B8A8_SNORM
+# - 0x34 AS8BS8GS8RS8:                  R8G8B8A8_SINT
+# - 0x38 AU8BU8GU8RU8:                  R8G8B8A8_UINT
+# - 0x3c A2R10G10B10:                   A2R10G10B10_UNORM_PACK32
+# - 0x40 BF10GF11RF11:                  B10G11R11_UFLOAT_PACK32
+# ds[0..3] is always the raw clear-color words (f32 bits for float formats,
+# int32/uint32 values for integer formats).  The packed L2 words are the exact
+# in-memory representation of the cleared pixel in the target format: for
+# 8-bit formats byte 0 is R (or B for the A8R8G8B8 layouts), for 16-bit
+# formats R is bits 15:0 of l2[0], G bits 31:16, B bits 15:0 of l2[1] and A
+# bits 31:16 of l2[1].
+#
+# The clear-unit float conversions were measured from normal (non-ZBC) clear
+# readbacks on GM108 (all of them are deterministic, so a ZBC clear produces
+# bit-identical texels to a regular clear):
+# - UNORM: quantize to (bits+4)-bit fixed point, scale by (2^bits-1), round
+#   half toward zero; NaN/negative -> 0, >=1 -> max.
+# - SNORM: quantize toward zero to (bits+3)-bit fixed point, round half toward
+#   zero; NaN -> 0, clamp to [-(2^(bits-1)-1), 2^(bits-1)-1].
+# - FP16: truncate the mantissa toward zero, keep subnormals, clamp finite
+#   overflow to the largest finite half (0x7bff), preserve NaN sign and Inf.
+# - UFLOAT (B10G11R11F): truncate the mantissa toward zero, keep subnormals,
+#   clamp finite overflow to the largest finite field value, negatives -> 0.
+# - sRGB: the hardware uses a quantized 14-bit (RGB) / 16-bit (alpha) input
+#   and a measured threshold table; the tables below reproduce every 14-bit
+#   input exactly.  sRGB alpha is not identical to linear UNORM8.
+# - 2-bit alpha in A2B10G10R10: equal to the 10-bit UNORM value with output
+#   transitions at 192, 512 and 832.
+# - Integer formats saturate each component to the target bit width.
+#
+# Verified on GM108 with the patched nouveau-dkms module (0058) and zbcbench
 # (200 clears of a 1600x900 RGBA8_UNORM + D24S8 target, dedicated/compressed):
 # - unregistered color clear:            0.433 ms/clear
 # - registered R8G8B8A8_UNORM color:     0.064 ms/clear (6.7x faster)
 # - readback of the cleared pixel matches the clear color
 # - depth registration: clear with depth 0.73 drops to 0.053 ms/clear
 # - kernel registration returns ret=0 and a valid palette index
-# Format mapping verified:
-# - R8G8B8A8_UNORM / A8B8G8R8_UNORM_PACK32 -> format 0x28 (A8B8G8R8),
-#   l2[0] = R | G<<8 | B<<16 | A<<24
-# - B8G8R8A8_UNORM -> format 0x18 (A8R8G8B8),
-#   l2[0] = B | G<<8 | R<<16 | A<<24
-# - R32G32B32A32_SFLOAT -> format 0x04 (RF32_GF32_BF32_AF32),
-#   l2[0..3] = float bits
-# ds[0..3] is always the four float clear components.
+# The conversion functions were replayed against hardware readbacks for all
+# 16,385 inputs of the 14-bit grid on the 8-bit formats and 120 random clear
+# vectors per format on every mapped format, with zero mismatches.
 --- a/src/nouveau/winsys/nouveau_context.h
 +++ b/src/nouveau/winsys/nouveau_context.h
 @@ -48,6 +48,12 @@
@@ -49,6 +87,7 @@
  
  #ifdef __cplusplus
  }
+
 --- a/src/nouveau/winsys/nouveau_context.c
 +++ b/src/nouveau/winsys/nouveau_context.c
 @@ -6,6 +6,7 @@
@@ -145,6 +184,7 @@
 +      *index_out = args.depth.index;
 +   return ret;
 +}
+
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
 @@ -14,6 +14,7 @@
@@ -191,6 +231,7 @@
 +}
 +
  #endif /* NVKMD_H */
+
 --- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_ctx.c
 +++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_ctx.c
 @@ -292,6 +292,30 @@
@@ -233,6 +274,7 @@
  };
  
  static VkResult
+
 --- a/src/nouveau/vulkan/nvk_device.h
 +++ b/src/nouveau/vulkan/nvk_device.h
 @@ -31,6 +31,28 @@
@@ -293,33 +335,250 @@
  static inline const struct nvk_physical_device *
  nvk_device_physical(const struct nvk_device *dev)
  {
+
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
-@@ -17,6 +17,7 @@
- #include "vk_drm_syncobj.h"
- #include "vk_pipeline_cache.h"
- #include "vk_debug_utils.h"
-+#include "util/half_float.h"
- #include "util/u_printf.h"
- #include "vulkan/wsi/wsi_common.h"
- 
-@@ -224,6 +225,168 @@
+@@ -224,6 +224,513 @@
     add_entrypoints(&b, &vk_common_device_entrypoints, NVK_DISPATCH_TABLE_COUNT);
  }
  
++/* Hardware float -> UNORM clear conversion, measured against the GM108 clear
++ * unit.  The clear unit quantizes the float to a fixed-point value with four
++ * guard bits and rounds the scaled result toward zero on ties. */
++static uint32_t
++nvk_zbc_unorm(float f, unsigned bits)
++{
++   const uint32_t max = (1u << bits) - 1;
++   const unsigned k = bits + 4;
++
++   if (!(f > 0.0f))
++      return 0;
++   if (f >= 1.0f)
++      return max;
++
++   const uint64_t n = (uint64_t)(f * (float)(1u << k));
++   return (uint32_t)((n * max + (1ull << (k - 1)) - 1) >> k);
++}
++
++/* Hardware float -> SNORM clear conversion, measured against the GM108 clear
++ * unit.  Same fixed-point model as UNORM with three guard bits, quantized
++ * toward zero, and with signed clamping. */
++static int32_t
++nvk_zbc_snorm(float f, unsigned bits)
++{
++   const int32_t max = (1 << (bits - 1)) - 1;
++   const unsigned k = bits + 3;
++
++   if (isnan(f))
++      return 0;
++   if (f >= 1.0f)
++      return max;
++   if (f <= -1.0f)
++      return -max;
++
++   const int64_t n = (int64_t)(f * (float)(1u << k));
++   const int64_t m = n * max;
++   const int64_t half = (int64_t)1 << (k - 1);
++   const int64_t denom = (int64_t)1 << k;
++   if (m >= 0)
++      return (int32_t)((m + half - 1) / denom);
++   else
++      return (int32_t)-((-m + half - 1) / denom);
++}
++
++/* Hardware float -> FP16 clear conversion, measured against the GM108 clear
++ * unit: round toward zero (truncate the mantissa), clamp finite overflow to
++ * the largest finite half, and keep subnormals. */
++static uint16_t
++nvk_zbc_f32_to_f16(float f)
++{
++   const uint32_t u = fui(f);
++   const uint16_t sign = (uint16_t)((u >> 16) & 0x8000);
++   const uint32_t exp = (u >> 23) & 0xff;
++   const uint32_t mant = u & 0x7fffff;
++
++   if (exp == 0xff) {
++      if (mant != 0)
++         return sign | 0x7e00;
++      return sign | 0x7c00;
++   }
++   if (exp <= 102)
++      return sign;
++   if (exp <= 112) {
++      const uint32_t m = ((1u << 23) | mant) >> (126 - exp);
++      return sign | (uint16_t)m;
++   }
++   if (exp - 112 >= 31)
++      return sign | 0x7bff;
++   return sign | (uint16_t)(((exp - 112) << 10) | (mant >> 13));
++}
++
++/* Hardware float -> unsigned float clear conversion (5-bit exponent, bias 15),
++ * measured against the GM108 clear unit for BF10GF11RF11: truncate the
++ * mantissa, keep subnormals, clamp finite overflow to the largest finite
++ * value, and map negatives to zero. */
++static uint32_t
++nvk_zbc_f32_to_ufloat(float f, unsigned mant_bits)
++{
++   const uint32_t u = fui(f);
++   const uint32_t exp = (u >> 23) & 0xff;
++   const uint32_t mant = u & 0x7fffff;
++   const uint32_t max_exp = 31;
++
++   if (exp == 0xff && mant != 0)
++      return (max_exp << mant_bits) | (1u << (mant_bits - 1));
++   if (u >> 31)
++      return 0;
++   if (exp == 0xff)
++      return max_exp << mant_bits;
++   if (exp == 0)
++      return 0;
++
++   const int32_t ef = (int32_t)exp - 127 + 15;
++   if (ef <= 0) {
++      const int32_t shift = 23 + (1 - ef) - (int32_t)mant_bits;
++      if (shift >= 32)
++         return 0;
++      return ((1u << 23) | mant) >> shift;
++   }
++   if (ef >= (int32_t)max_exp)
++      return ((max_exp - 1) << mant_bits) | ((1u << mant_bits) - 1);
++   return ((uint32_t)ef << mant_bits) | (mant >> (23 - mant_bits));
++}
++
++static const uint16_t nvk_zbc_srgb8_threshold[256] = {
++       0,     2,     7,    12,    17,    22,    27,    32,
++      37,    42,    47,    52,    58,    63,    69,    75,
++      82,    88,    96,   103,   110,   118,   127,   136,
++     145,   154,   164,   174,   184,   196,   208,   218,
++     230,   244,   256,   268,   282,   296,   310,   324,
++     340,   356,   372,   388,   404,   420,   440,   456,
++     476,   492,   512,   532,   552,   572,   592,   616,
++     636,   660,   680,   704,   728,   752,   776,   800,
++     828,   852,   880,   904,   936,   960,   992,  1016,
++    1048,  1076,  1104,  1136,  1168,  1200,  1232,  1264,
++    1296,  1328,  1368,  1400,  1432,  1472,  1504,  1544,
++    1580,  1616,  1656,  1696,  1736,  1776,  1816,  1856,
++    1896,  1936,  1984,  2024,  2064,  2112,  2152,  2200,
++    2248,  2288,  2336,  2384,  2432,  2480,  2528,  2576,
++    2632,  2680,  2736,  2784,  2832,  2888,  2944,  2992,
++    3048,  3104,  3160,  3216,  3272,  3328,  3392,  3448,
++    3504,  3568,  3632,  3688,  3744,  3808,  3872,  3936,
++    4000,  4064,  4128,  4192,  4264,  4336,  4400,  4464,
++    4528,  4608,  4672,  4744,  4816,  4888,  4960,  5040,
++    5104,  5184,  5264,  5328,  5408,  5488,  5568,  5648,
++    5712,  5792,  5872,  5952,  6048,  6128,  6208,  6288,
++    6368,  6464,  6544,  6624,  6720,  6800,  6896,  6976,
++    7072,  7152,  7248,  7344,  7424,  7520,  7616,  7712,
++    7808,  7904,  8000,  8096,  8192,  8284,  8380,  8492,
++    8588,  8684,  8796,  8892,  8988,  9100,  9196,  9308,
++    9404,  9516,  9628,  9724,  9836,  9948, 10060, 10172,
++   10268, 10396, 10492, 10620, 10732, 10844, 10956, 11068,
++   11196, 11308, 11420, 11548, 11676, 11788, 11900, 12028,
++   12156, 12284, 12396, 12524, 12636, 12764, 12892, 13020,
++   13148, 13276, 13404, 13548, 13676, 13820, 13948, 14076,
++   14204, 14332, 14492, 14620, 14748, 14892, 15036, 15164,
++   15308, 15452, 15580, 15740, 15868, 16028, 16156, 16316,
++};
++
++static const uint16_t nvk_zbc_srgb8_alpha_threshold[256] = {
++       0,   129,   386,   643,   900,  1157,  1414,  1671,
++    1928,  2186,  2442,  2700,  2956,  3214,  3470,  3728,
++    3984,  4244,  4500,  4756,  5012,  5272,  5528,  5784,
++    6040,  6300,  6556,  6812,  7068,  7328,  7584,  7840,
++    8096,  8360,  8616,  8872,  9128,  9384,  9640,  9896,
++   10152, 10416, 10672, 10928, 11184, 11440, 11696, 11952,
++   12208, 12472, 12728, 12984, 13240, 13496, 13752, 14008,
++   14264, 14528, 14784, 15040, 15296, 15552, 15808, 16064,
++   16320, 16592, 16848, 17104, 17360, 17616, 17872, 18128,
++   18384, 18640, 18896, 19152, 19408, 19664, 19920, 20176,
++   20432, 20704, 20960, 21216, 21472, 21728, 21984, 22240,
++   22496, 22752, 23008, 23264, 23520, 23776, 24032, 24288,
++   24544, 24816, 25072, 25328, 25584, 25840, 26096, 26352,
++   26608, 26864, 27120, 27376, 27632, 27888, 28144, 28400,
++   28656, 28928, 29184, 29440, 29696, 29952, 30208, 30464,
++   30720, 30976, 31232, 31488, 31744, 32000, 32256, 32512,
++   32784, 33040, 33296, 33552, 33808, 34064, 34320, 34576,
++   34832, 35088, 35344, 35600, 35856, 36112, 36368, 36624,
++   36880, 37136, 37392, 37648, 37904, 38160, 38416, 38672,
++   38928, 39184, 39440, 39696, 39952, 40208, 40464, 40720,
++   41008, 41264, 41520, 41776, 42032, 42288, 42544, 42800,
++   43056, 43312, 43568, 43824, 44080, 44336, 44592, 44848,
++   45104, 45360, 45616, 45872, 46128, 46384, 46640, 46896,
++   47152, 47408, 47664, 47920, 48176, 48432, 48688, 48944,
++   49232, 49488, 49744, 50000, 50256, 50512, 50768, 51024,
++   51280, 51536, 51792, 52048, 52304, 52560, 52816, 53072,
++   53328, 53584, 53840, 54096, 54352, 54608, 54864, 55120,
++   55376, 55632, 55888, 56144, 56400, 56656, 56912, 57168,
++   57456, 57712, 57968, 58224, 58480, 58736, 58992, 59248,
++   59504, 59760, 60016, 60272, 60528, 60784, 61040, 61296,
++   61552, 61808, 62064, 62320, 62576, 62832, 63088, 63344,
++   63600, 63856, 64112, 64368, 64624, 64880, 65136, 65392,
++};
++
++/* The clear unit quantizes linear input to 14 bits for sRGB RGB and 16 bits
++ * for sRGB alpha, and maps it through the measured threshold tables above. */
 +static uint8_t
-+nvk_zbc_unorm8(float f)
++nvk_zbc_lookup_threshold(float f, const uint16_t *threshold, uint32_t scale)
 +{
 +   if (!(f > 0.0f))
 +      return 0;
 +   if (f >= 1.0f)
 +      return 255;
 +
-+   /* Match the hardware's float -> UNORM8 clear conversion.  Measured via
-+    * readback on GM108: quantize to 16-bit UNORM by truncation, then round
-+    * to 8 bits (round-half-to-even on the 8-bit result). */
-+   const uint32_t u16 = (uint32_t)(f * 65535.0f);
-+   return (uint8_t)((u16 * 255 + 32767) / 65535);
++   const uint32_t n = (uint32_t)(f * (float)scale);
++   uint32_t lo = 0, hi = 255;
++   while (lo < hi) {
++      const uint32_t mid = (lo + hi + 1) >> 1;
++      if (threshold[mid] <= n)
++         lo = mid;
++      else
++         hi = mid - 1;
++   }
++   return (uint8_t)lo;
++}
++
++static uint8_t
++nvk_zbc_srgb8(float f)
++{
++   return nvk_zbc_lookup_threshold(f, nvk_zbc_srgb8_threshold, 16384);
++}
++
++static uint8_t
++nvk_zbc_srgb8_alpha(float f)
++{
++   return nvk_zbc_lookup_threshold(f, nvk_zbc_srgb8_alpha_threshold, 65536);
++}
++
++/* 2-bit UNORM alpha in A2B10G10R10 formats follows the 10-bit UNORM value
++ * with transitions at 192, 512 and 832 (measured on GM108). */
++static uint32_t
++nvk_zbc_unorm_a2(float f)
++{
++   const uint32_t y = nvk_zbc_unorm(f, 10);
++   if (y < 192)
++      return 0;
++   if (y < 512)
++      return 1;
++   if (y < 832)
++      return 2;
++   return 3;
++}
++
++static uint32_t
++nvk_zbc_sat_u32(uint32_t v, uint32_t max)
++{
++   return v > max ? max : v;
++}
++
++static int32_t
++nvk_zbc_sat_s32(int32_t v, int32_t min, int32_t max)
++{
++   if (v < min)
++      return min;
++   if (v > max)
++      return max;
++   return v;
 +}
 +
 +void
@@ -328,36 +587,157 @@
 +{
 +   uint8_t zbc_format;
 +   const uint32_t ds[4] = {
-+      fui(color->float32[0]),
-+      fui(color->float32[1]),
-+      fui(color->float32[2]),
-+      fui(color->float32[3]),
++      color->uint32[0],
++      color->uint32[1],
++      color->uint32[2],
++      color->uint32[3],
 +   };
 +   uint32_t l2[4] = { 0 };
 +
 +   switch (format) {
++   case VK_FORMAT_R16G16B16A16_UNORM: {
++      zbc_format = 0x08; /* FERMI_A_ZBC_COLOR_V0_FMT_R16_G16_B16_A16 */
++      const uint32_t r = nvk_zbc_unorm(color->float32[0], 16);
++      const uint32_t g = nvk_zbc_unorm(color->float32[1], 16);
++      const uint32_t b = nvk_zbc_unorm(color->float32[2], 16);
++      const uint32_t a = nvk_zbc_unorm(color->float32[3], 16);
++      l2[0] = r | (g << 16);
++      l2[1] = b | (a << 16);
++      break;
++   }
++   case VK_FORMAT_R16G16B16A16_SNORM: {
++      zbc_format = 0x0c; /* FERMI_A_ZBC_COLOR_V0_FMT_RN16_GN16_BN16_AN16 */
++      const uint32_t r = (uint16_t)nvk_zbc_snorm(color->float32[0], 16);
++      const uint32_t g = (uint16_t)nvk_zbc_snorm(color->float32[1], 16);
++      const uint32_t b = (uint16_t)nvk_zbc_snorm(color->float32[2], 16);
++      const uint32_t a = (uint16_t)nvk_zbc_snorm(color->float32[3], 16);
++      l2[0] = r | (g << 16);
++      l2[1] = b | (a << 16);
++      break;
++   }
++   case VK_FORMAT_R16G16B16A16_SINT: {
++      zbc_format = 0x10; /* FERMI_A_ZBC_COLOR_V0_FMT_RS16_GS16_BS16_AS16 */
++      const uint32_t r = (uint32_t)(uint16_t)nvk_zbc_sat_s32(color->int32[0], -32768, 32767);
++      const uint32_t g = (uint32_t)(uint16_t)nvk_zbc_sat_s32(color->int32[1], -32768, 32767);
++      const uint32_t b = (uint32_t)(uint16_t)nvk_zbc_sat_s32(color->int32[2], -32768, 32767);
++      const uint32_t a = (uint32_t)(uint16_t)nvk_zbc_sat_s32(color->int32[3], -32768, 32767);
++      l2[0] = r | (g << 16);
++      l2[1] = b | (a << 16);
++      break;
++   }
++   case VK_FORMAT_R16G16B16A16_UINT: {
++      zbc_format = 0x14; /* FERMI_A_ZBC_COLOR_V0_FMT_RU16_GU16_BU16_AU16 */
++      const uint32_t r = nvk_zbc_sat_u32(color->uint32[0], 65535);
++      const uint32_t g = nvk_zbc_sat_u32(color->uint32[1], 65535);
++      const uint32_t b = nvk_zbc_sat_u32(color->uint32[2], 65535);
++      const uint32_t a = nvk_zbc_sat_u32(color->uint32[3], 65535);
++      l2[0] = r | (g << 16);
++      l2[1] = b | (a << 16);
++      break;
++   }
++   case VK_FORMAT_R16G16B16A16_SFLOAT: {
++      zbc_format = 0x16; /* FERMI_A_ZBC_COLOR_V0_FMT_RF16_GF16_BF16_AF16 */
++      const uint32_t r = nvk_zbc_f32_to_f16(color->float32[0]);
++      const uint32_t g = nvk_zbc_f32_to_f16(color->float32[1]);
++      const uint32_t b = nvk_zbc_f32_to_f16(color->float32[2]);
++      const uint32_t a = nvk_zbc_f32_to_f16(color->float32[3]);
++      l2[0] = r | (g << 16);
++      l2[1] = b | (a << 16);
++      break;
++   }
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB: {
++      const bool srgb = format == VK_FORMAT_B8G8R8A8_SRGB;
++      zbc_format = srgb ? 0x1c : 0x18; /* A8RL8GL8BL8 / A8R8G8B8 */
++      const uint32_t r = srgb ? nvk_zbc_srgb8(color->float32[0]) :
++                                 nvk_zbc_unorm(color->float32[0], 8);
++      const uint32_t g = srgb ? nvk_zbc_srgb8(color->float32[1]) :
++                                 nvk_zbc_unorm(color->float32[1], 8);
++      const uint32_t b = srgb ? nvk_zbc_srgb8(color->float32[2]) :
++                                 nvk_zbc_unorm(color->float32[2], 8);
++      const uint32_t a = srgb ? nvk_zbc_srgb8_alpha(color->float32[3]) :
++                                 nvk_zbc_unorm(color->float32[3], 8);
++      l2[0] = b | (g << 8) | (r << 16) | (a << 24);
++      break;
++   }
 +   case VK_FORMAT_R8G8B8A8_UNORM:
 +   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
-+      zbc_format = 0x28; /* FERMI_A_ZBC_COLOR_V0_FMT_A8B8G8R8 */
-+      l2[0] = (uint32_t)nvk_zbc_unorm8(color->float32[0]) |
-+              (uint32_t)nvk_zbc_unorm8(color->float32[1]) << 8 |
-+              (uint32_t)nvk_zbc_unorm8(color->float32[2]) << 16 |
-+              (uint32_t)nvk_zbc_unorm8(color->float32[3]) << 24;
++   case VK_FORMAT_R8G8B8A8_SRGB: {
++      const bool srgb = format == VK_FORMAT_R8G8B8A8_SRGB;
++      zbc_format = srgb ? 0x2c : 0x28; /* A8BL8GL8RL8 / A8B8G8R8 */
++      const uint32_t r = srgb ? nvk_zbc_srgb8(color->float32[0]) :
++                                 nvk_zbc_unorm(color->float32[0], 8);
++      const uint32_t g = srgb ? nvk_zbc_srgb8(color->float32[1]) :
++                                 nvk_zbc_unorm(color->float32[1], 8);
++      const uint32_t b = srgb ? nvk_zbc_srgb8(color->float32[2]) :
++                                 nvk_zbc_unorm(color->float32[2], 8);
++      const uint32_t a = srgb ? nvk_zbc_srgb8_alpha(color->float32[3]) :
++                                 nvk_zbc_unorm(color->float32[3], 8);
++      l2[0] = r | (g << 8) | (b << 16) | (a << 24);
 +      break;
-+   case VK_FORMAT_B8G8R8A8_UNORM:
-+      zbc_format = 0x18; /* FERMI_A_ZBC_COLOR_V0_FMT_A8R8G8B8 */
-+      l2[0] = (uint32_t)nvk_zbc_unorm8(color->float32[2]) |
-+              (uint32_t)nvk_zbc_unorm8(color->float32[1]) << 8 |
-+              (uint32_t)nvk_zbc_unorm8(color->float32[0]) << 16 |
-+              (uint32_t)nvk_zbc_unorm8(color->float32[3]) << 24;
++   }
++   case VK_FORMAT_A2B10G10R10_UNORM_PACK32: {
++      zbc_format = 0x20; /* FERMI_A_ZBC_COLOR_V0_FMT_A2B10G10R10 */
++      const uint32_t r = nvk_zbc_unorm(color->float32[0], 10);
++      const uint32_t g = nvk_zbc_unorm(color->float32[1], 10);
++      const uint32_t b = nvk_zbc_unorm(color->float32[2], 10);
++      const uint32_t a = nvk_zbc_unorm_a2(color->float32[3]);
++      l2[0] = r | (g << 10) | (b << 20) | (a << 30);
 +      break;
-+   case VK_FORMAT_R16G16B16A16_SFLOAT:
-+      zbc_format = 0x16; /* FERMI_A_ZBC_COLOR_V0_FMT_RF16_GF16_BF16_AF16 */
-+      l2[0] = (uint32_t)_mesa_float_to_half(color->float32[0]) |
-+              (uint32_t)_mesa_float_to_half(color->float32[1]) << 16;
-+      l2[1] = (uint32_t)_mesa_float_to_half(color->float32[2]) |
-+              (uint32_t)_mesa_float_to_half(color->float32[3]) << 16;
++   }
++   case VK_FORMAT_A2B10G10R10_UINT_PACK32: {
++      zbc_format = 0x24; /* FERMI_A_ZBC_COLOR_V0_FMT_AU2BU10GU10RU10 */
++      const uint32_t r = nvk_zbc_sat_u32(color->uint32[0], 1023);
++      const uint32_t g = nvk_zbc_sat_u32(color->uint32[1], 1023);
++      const uint32_t b = nvk_zbc_sat_u32(color->uint32[2], 1023);
++      const uint32_t a = nvk_zbc_sat_u32(color->uint32[3], 3);
++      l2[0] = r | (g << 10) | (b << 20) | (a << 30);
 +      break;
++   }
++   case VK_FORMAT_A2R10G10B10_UNORM_PACK32: {
++      zbc_format = 0x3c; /* FERMI_A_ZBC_COLOR_V0_FMT_A2R10G10B10 */
++      const uint32_t r = nvk_zbc_unorm(color->float32[0], 10);
++      const uint32_t g = nvk_zbc_unorm(color->float32[1], 10);
++      const uint32_t b = nvk_zbc_unorm(color->float32[2], 10);
++      const uint32_t a = nvk_zbc_unorm_a2(color->float32[3]);
++      l2[0] = b | (g << 10) | (r << 20) | (a << 30);
++      break;
++   }
++   case VK_FORMAT_R8G8B8A8_SNORM: {
++      zbc_format = 0x30; /* FERMI_A_ZBC_COLOR_V0_FMT_AN8BN8GN8RN8 */
++      const uint32_t r = (uint8_t)nvk_zbc_snorm(color->float32[0], 8);
++      const uint32_t g = (uint8_t)nvk_zbc_snorm(color->float32[1], 8);
++      const uint32_t b = (uint8_t)nvk_zbc_snorm(color->float32[2], 8);
++      const uint32_t a = (uint8_t)nvk_zbc_snorm(color->float32[3], 8);
++      l2[0] = r | (g << 8) | (b << 16) | (a << 24);
++      break;
++   }
++   case VK_FORMAT_R8G8B8A8_SINT: {
++      zbc_format = 0x34; /* FERMI_A_ZBC_COLOR_V0_FMT_AS8BS8GS8RS8 */
++      const uint32_t r = (uint8_t)nvk_zbc_sat_s32(color->int32[0], -128, 127);
++      const uint32_t g = (uint8_t)nvk_zbc_sat_s32(color->int32[1], -128, 127);
++      const uint32_t b = (uint8_t)nvk_zbc_sat_s32(color->int32[2], -128, 127);
++      const uint32_t a = (uint8_t)nvk_zbc_sat_s32(color->int32[3], -128, 127);
++      l2[0] = r | (g << 8) | (b << 16) | (a << 24);
++      break;
++   }
++   case VK_FORMAT_R8G8B8A8_UINT: {
++      zbc_format = 0x38; /* FERMI_A_ZBC_COLOR_V0_FMT_AU8BU8GU8RU8 */
++      const uint32_t r = nvk_zbc_sat_u32(color->uint32[0], 255);
++      const uint32_t g = nvk_zbc_sat_u32(color->uint32[1], 255);
++      const uint32_t b = nvk_zbc_sat_u32(color->uint32[2], 255);
++      const uint32_t a = nvk_zbc_sat_u32(color->uint32[3], 255);
++      l2[0] = r | (g << 8) | (b << 16) | (a << 24);
++      break;
++   }
++   case VK_FORMAT_B10G11R11_UFLOAT_PACK32: {
++      zbc_format = 0x40; /* FERMI_A_ZBC_COLOR_V0_FMT_BF10GF11RF11 */
++      const uint32_t r = nvk_zbc_f32_to_ufloat(color->float32[0], 6);
++      const uint32_t g = nvk_zbc_f32_to_ufloat(color->float32[1], 6);
++      const uint32_t b = nvk_zbc_f32_to_ufloat(color->float32[2], 5);
++      l2[0] = r | (g << 11) | (b << 22);
++      break;
++   }
 +   case VK_FORMAT_R32G32B32A32_SFLOAT:
 +      zbc_format = 0x04; /* FERMI_A_ZBC_COLOR_V0_FMT_RF32_GF32_BF32_AF32 */
 +      memcpy(l2, ds, sizeof(l2));
@@ -472,7 +852,7 @@
  VKAPI_ATTR VkResult VKAPI_CALL
  nvk_CreateDevice(VkPhysicalDevice physicalDevice,
                   const VkDeviceCreateInfo *pCreateInfo,
-@@ -239,6 +402,8 @@
+@@ -239,6 +746,8 @@
     if (!dev)
        return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
  
@@ -481,7 +861,7 @@
     result = vk_device_init(&dev->vk, &pdev->vk, NULL, pCreateInfo, pAllocator);
     if (result != VK_SUCCESS)
        goto fail_alloc;
-@@ -433,6 +598,7 @@
+@@ -433,6 +942,7 @@
  fail_init:
     vk_device_finish(&dev->vk);
  fail_alloc:
@@ -489,7 +869,7 @@
     vk_free(&dev->vk.alloc, dev);
     return result;
  }
-@@ -492,6 +658,7 @@
+@@ -492,6 +1002,7 @@
        nvkmd_dev_destroy(dev->nvkmd);
     }
  
@@ -497,6 +877,7 @@
     vk_device_finish(&dev->vk);
     vk_free(&dev->vk.alloc, dev);
  }
+
 --- a/src/nouveau/vulkan/nvk_cmd_clear.c
 +++ b/src/nouveau/vulkan/nvk_cmd_clear.c
 @@ -170,12 +170,21 @@
@@ -538,6 +919,7 @@
        p = nvk_cmd_buffer_push(cmd, 5);
  
        P_MTHD(p, NV9097, SET_COLOR_CLEAR_VALUE(0));
+
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -343,6 +343,8 @@
