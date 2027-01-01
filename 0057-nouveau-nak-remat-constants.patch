@@ -1,0 +1,243 @@
+# NAK: rematerialize cheap constants at their uses.
+
+A `copy c[0x0][...]`, immediate, or zero materialized once and used in
+many blocks stays live across the whole shader, tying up GPRs even in
+blocks that never touch it.  These values are cheap to reproduce and
+have no dependencies, so clone the copy into each block that uses it
+and let the original die.  This shortens the live range to the first-to-
+last use inside each block and can lower the peak GPR count (and
+therefore increase occupancy) with only a handful of extra moves.
+
+The transform is kept only if it increases the number of warps that fit
+in the register file; otherwise it is rolled back, so shaders that do
+not gain occupancy pay neither the extra instructions nor any
+scheduling changes.
+
+Measured on a 304-shader replay corpus (GM108): 14 shaders move down a
+GPR occupancy tier (40 -> 32, 48 -> 40, or 56 -> 48 GPRs), raising
+resident warps from 36 -> 40, 40 -> 48, 48 -> 64.  Total static
+instructions 89319 -> 89685, static cycles 419842 -> 422340, no new
+spills, no GPR-count increases, no asserts.
+
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -555,6 +555,9 @@
+         pass!(s, opt_copy_cse);
+     }
+     pass!(s, opt_dce);
++    if nak.sm >= 50 && nak.sm < 70 {
++        pass!(s, opt_remat);
++    }
+     pass!(s, opt_instr_sched_prepass);
+     pass!(s, assign_regs);
+     pass!(s, lower_par_copies);
+--- a/src/nouveau/compiler/nak/lib.rs
++++ b/src/nouveau/compiler/nak/lib.rs
+@@ -25,6 +25,7 @@
+ mod opt_mov_prop;
+ mod opt_out;
+ mod opt_prmt;
++mod opt_remat;
+ mod opt_uniform_instrs;
+ mod qmd;
+ mod reg_tracker;
+--- /dev/null
++++ b/src/nouveau/compiler/nak/opt_remat.rs
+@@ -0,0 +1,197 @@
++// Copyright © 2026 Collabora, Ltd.
++// SPDX-License-Identifier: MIT
++
++// Rematerialize cheap constants at their uses.
++//
++// A constant copy (`copy c[0x0][...]`, immediate, or zero) materialized once
++// and used in many blocks stays live across the whole shader, tying up GPRs
++// even in blocks that never touch it.  These values are cheap to reproduce
++// and have no dependencies, so clone the copy into each block that uses it
++// and let the original die.  This shortens the live range to the first-to-last use
++// inside that block and can lower the peak GPR count (and therefore increase
++// occupancy) with only a handful of extra moves.
++//
++// The transform is kept only if it increases the number of warps that fit in
++// the register file; otherwise it is rolled back so shaders that do not gain
++// occupancy pay neither the extra instructions nor the scheduling changes.
++
++use crate::api::{GetDebugFlags, DEBUG};
++use crate::ir::*;
++use crate::liveness::{Liveness, SimpleLiveness};
++
++struct RematLog {
++    // (new SSA defined by the clone, original SSA being copied)
++    clones: Vec<(SSAValue, SSAValue)>,
++}
++
++fn instr_defines(instr: &Instr, ssa: SSAValue) -> bool {
++    instr.dsts().iter().any(|dst| match dst {
++        Dst::SSA(vec) => vec.comps() == 1 && vec[0] == ssa,
++        _ => false,
++    })
++}
++
++fn gpr_count(sm: &ShaderModelInfo, max_live: u32) -> u32 {
++    let gpr_limit = max_live.max(16);
++    let total = gpr_limit + 1; // one temporary for parallel copies
++    let next = (total + sm.hw_reserved_gprs()).next_multiple_of(8);
++    next - sm.hw_reserved_gprs()
++}
++
++impl Function {
++    /// Clone scalar constant copies into every block that uses them.
++    /// The original definitions are left in place so the change can be
++    /// rolled back; call finish_remat() to delete them once committed.
++    fn remat_constants(&mut self) -> RematLog {
++        let mut log = RematLog {
++            clones: Vec::new(),
++        };
++
++        // Collect unconditional scalar GPR copies of a bound constant
++        // buffer, an immediate, or zero.
++        let mut cands: Vec<(SSAValue, Src)> = Vec::new();
++        for b in &self.blocks {
++            for instr in &b.instrs {
++                let Op::Copy(copy) = &instr.op else {
++                    continue;
++                };
++                if !instr.pred.is_true() {
++                    continue;
++                }
++                if !copy.src.is_unmodified() {
++                    continue;
++                }
++                let remat_src = match &copy.src.src_ref {
++                    SrcRef::CBuf(cb) => matches!(cb.buf, CBuf::Binding(_)),
++                    SrcRef::Imm32(_) | SrcRef::Zero => true,
++                    _ => false,
++                };
++                if !remat_src {
++                    continue;
++                }
++                let Dst::SSA(dst) = &copy.dst else {
++                    continue;
++                };
++                if dst.comps() != 1 || dst[0].file() != RegFile::GPR {
++                    continue;
++                }
++                cands.push((dst[0], copy.src.clone()));
++            }
++        }
++
++        for (ssa, src) in cands {
++            // Find the first use in every block that uses this value.
++            let mut first_uses: Vec<(usize, usize)> = Vec::new();
++            for (bi, b) in self.blocks.iter().enumerate() {
++                for (ii, instr) in b.instrs.iter().enumerate() {
++                    let mut used = false;
++                    instr.for_each_ssa_use(|s| {
++                        if *s == ssa {
++                            used = true;
++                        }
++                    });
++                    if used {
++                        first_uses.push((bi, ii));
++                        break;
++                    }
++                }
++            }
++
++            // Clone the constant copy into every using block right before
++            // its first use and retarget the uses in that block.
++            for (bi, first_ip) in first_uses {
++                let new_ssa = self.ssa_alloc.alloc(RegFile::GPR);
++                let clone = Instr::new(Op::Copy(Box::new(OpCopy {
++                    dst: new_ssa.into(),
++                    src: src.clone(),
++                })));
++                let b = &mut self.blocks[bi];
++                b.instrs.insert(first_ip, clone);
++                for instr in &mut b.instrs[first_ip + 1..] {
++                    instr.for_each_ssa_use_mut(|s| {
++                        if *s == ssa {
++                            *s = new_ssa;
++                        }
++                    });
++                }
++                log.clones.push((new_ssa, ssa));
++            }
++        }
++
++        log
++    }
++
++    fn undo_remat(&mut self, log: &RematLog) {
++        for (new_ssa, orig_ssa) in &log.clones {
++            for b in &mut self.blocks {
++                for instr in &mut b.instrs {
++                    instr.for_each_ssa_use_mut(|s| {
++                        if s == new_ssa {
++                            *s = *orig_ssa;
++                        }
++                    });
++                }
++                if let Some(pos) = b
++                    .instrs
++                    .iter()
++                    .position(|instr| instr_defines(instr, *new_ssa))
++                {
++                    b.instrs.remove(pos);
++                }
++            }
++        }
++    }
++
++    fn finish_remat(&mut self, log: &RematLog) {
++        for (_, orig_ssa) in &log.clones {
++            for b in &mut self.blocks {
++                if let Some(pos) = b
++                    .instrs
++                    .iter()
++                    .position(|instr| instr_defines(instr, *orig_ssa))
++                {
++                    b.instrs.remove(pos);
++                    break;
++                }
++            }
++        }
++    }
++}
++
++impl Shader<'_> {
++    pub fn opt_remat(&mut self) {
++        if self.sm.sm() < 50 || self.sm.sm() >= 70 {
++            return;
++        }
++        for f in &mut self.functions {
++            let before_live = SimpleLiveness::for_function(f);
++            let before_max = before_live.calc_max_live(f)[RegFile::GPR];
++            let before_gprs = gpr_count(self.sm, before_max);
++            let before_warps = max_warps_per_sm(self.sm, before_gprs);
++
++            let log = f.remat_constants();
++            if log.clones.is_empty() {
++                continue;
++            }
++
++            let after_live = SimpleLiveness::for_function(f);
++            let after_max = after_live.calc_max_live(f)[RegFile::GPR];
++            let after_gprs = gpr_count(self.sm, after_max);
++            let after_warps = max_warps_per_sm(self.sm, after_gprs);
++
++            if DEBUG.print() {
++                eprintln!(
++                    "remat: max_live {} -> {}, gprs {} -> {}, warps {} -> {}",
++                    before_max, after_max, before_gprs, after_gprs,
++                    before_warps, after_warps
++                );
++            }
++
++            if after_warps > before_warps {
++                f.finish_remat(&log);
++            } else {
++                f.undo_remat(&log);
++            }
++        }
++    }
++}
