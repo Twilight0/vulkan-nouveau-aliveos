@@ -295,7 +295,15 @@
  {
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
-@@ -224,6 +224,161 @@
+@@ -17,6 +17,7 @@
+ #include "vk_drm_syncobj.h"
+ #include "vk_pipeline_cache.h"
+ #include "vk_debug_utils.h"
++#include "util/half_float.h"
+ #include "util/u_printf.h"
+ #include "vulkan/wsi/wsi_common.h"
+ 
+@@ -224,6 +225,168 @@
     add_entrypoints(&b, &vk_common_device_entrypoints, NVK_DISPATCH_TABLE_COUNT);
  }
  
@@ -342,6 +350,13 @@
 +              (uint32_t)nvk_zbc_unorm8(color->float32[1]) << 8 |
 +              (uint32_t)nvk_zbc_unorm8(color->float32[0]) << 16 |
 +              (uint32_t)nvk_zbc_unorm8(color->float32[3]) << 24;
++      break;
++   case VK_FORMAT_R16G16B16A16_SFLOAT:
++      zbc_format = 0x16; /* FERMI_A_ZBC_COLOR_V0_FMT_RF16_GF16_BF16_AF16 */
++      l2[0] = (uint32_t)_mesa_float_to_half(color->float32[0]) |
++              (uint32_t)_mesa_float_to_half(color->float32[1]) << 16;
++      l2[1] = (uint32_t)_mesa_float_to_half(color->float32[2]) |
++              (uint32_t)_mesa_float_to_half(color->float32[3]) << 16;
 +      break;
 +   case VK_FORMAT_R32G32B32A32_SFLOAT:
 +      zbc_format = 0x04; /* FERMI_A_ZBC_COLOR_V0_FMT_RF32_GF32_BF32_AF32 */
@@ -457,7 +472,7 @@
  VKAPI_ATTR VkResult VKAPI_CALL
  nvk_CreateDevice(VkPhysicalDevice physicalDevice,
                   const VkDeviceCreateInfo *pCreateInfo,
-@@ -239,6 +394,8 @@
+@@ -239,6 +402,8 @@
     if (!dev)
        return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
  
@@ -466,7 +481,7 @@
     result = vk_device_init(&dev->vk, &pdev->vk, NULL, pCreateInfo, pAllocator);
     if (result != VK_SUCCESS)
        goto fail_alloc;
-@@ -433,6 +590,7 @@
+@@ -433,6 +598,7 @@
  fail_init:
     vk_device_finish(&dev->vk);
  fail_alloc:
@@ -474,7 +489,7 @@
     vk_free(&dev->vk.alloc, dev);
     return result;
  }
-@@ -492,6 +650,7 @@
+@@ -492,6 +658,7 @@
        nvkmd_dev_destroy(dev->nvkmd);
     }
  
