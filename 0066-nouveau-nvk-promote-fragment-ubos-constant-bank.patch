@@ -1,0 +1,86 @@
+# NVK: promote fragment UBO descriptors to the hardware constant bank on
+# pre-Turing GPUs.
+#
+# Patch 0022 promoted vertex UBO descriptors to the hardware constant bank
+# (NVK_CBUF_TYPE_UBO_DESC -> SET_CONSTANT_BUFFER_SELECTOR/BIND_GROUP_CONSTANT_BUFFER)
+# on pre-Turing, but deliberately excluded fragment shaders.  As a result all
+# fragment UBO/light-grid accesses were lowered to per-fragment global loads
+# (load_global_nv / ld.global.a64.constant.b128), including a per-fragment
+# descriptor load from the descriptor-set buffer, and the load latencies were
+# serialized by register reuse.
+#
+# Allow fragment UBO_DESC bindings with use_count >= 4 to be promoted as
+# well.  Fragment shaders execute per pixel, so even a handful of UBO loads
+# amortizes the per-draw descriptor push; the threshold keeps trivial shaders
+# off the indirect push path.  Vertex keeps its existing use_count >= 16 gate.
+#
+# Also harden nvk_cmd_flush_gfx_cbufs(): for a UBO_DESC cbuf whose descriptor
+# set is not of type SET/BUFFER (unbound set, or a push set that
+# nvk_cmd_buffer_get_cbuf_addr() could not resolve), bind the cbuf slot
+# invalid instead of calling nvk_cmd_buffer_get_cbuf_descriptor_addr(), which
+# asserts/UNREACHABLE()s in release builds and could feed a bogus indirect
+# address to the MME.
+#
+# Measured on GM108 (GeForce 940M, NVK) with lbench (4 fullscreen passes,
+# 1600x900, 1024x1024 RGBA8 textures, device-local UBO):
+#   ubo8   (8 vec4 from fragment UBO):       5.45 ms -> 4.19 ms (-23%)
+#   lg_ubo (2 cube + 5 2D + 8 UBO vec4):     8.68 ms -> 5.91 ms (-32%)
+#   push8 / lg_push (constant bank refs):    unchanged (3.1 / 5.4 ms)
+#   tex8 (6 2D fetches):                     unchanged (6.6 ms)
+# Output verified by readback (ubo8 pixel0 = 127, expected 0.5).
+# In-game mode-17 measurement of the fragment UBO/global-load path: ~5.2 ms
+# of a ~34.4 ms frame.
+--- a/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_descriptors.c
+@@ -501,12 +501,18 @@
+          continue;
+ 
+       /* Prior to Turing, indirect cbufs require splitting the pushbuf and
+-       * pushing bits of the descriptor set.  Do this only for vertex UBOs
+-       * where the constant-cache path is a win. */
++       * pushing bits of the descriptor set.  Do this for vertex and fragment
++       * UBOs where the constant-cache path is a win.  Fragment shaders run
++       * per pixel, so even a few UBO loads amortize the per-draw push; the
++       * threshold is kept low (4) so trivial shaders still avoid the cost. */
+       if (ctx->dev_info->cls_eng3d < TURING_A &&
+           cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC &&
+-          (nir->info.stage != MESA_SHADER_VERTEX ||
+-           cbufs[i].use_count < 16))
++          ((nir->info.stage == MESA_SHADER_VERTEX &&
++            cbufs[i].use_count < 16) ||
++           (nir->info.stage == MESA_SHADER_FRAGMENT &&
++            cbufs[i].use_count < 4) ||
++           (nir->info.stage != MESA_SHADER_VERTEX &&
++            nir->info.stage != MESA_SHADER_FRAGMENT)))
+          continue;
+ 
+       ctx->cbuf_map->cbufs[ctx->cbuf_map->cbuf_count++] = cbufs[i].key;
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -4478,7 +4478,8 @@
+                .valid = ba.size > 0,
+                .shader_slot = c,
+             });
+-         } else {
++         } else if (desc->sets[cbuf->desc_set].type == NVK_DESCRIPTOR_SET_TYPE_SET ||
++                    desc->sets[cbuf->desc_set].type == NVK_DESCRIPTOR_SET_TYPE_BUFFER) {
+             uint64_t desc_addr =
+                nvk_cmd_buffer_get_cbuf_descriptor_addr(cmd, desc, cbuf);
+ 
+@@ -4498,6 +4499,16 @@
+                nv_push_update_count(p, 3);
+                nvk_cmd_buffer_push_indirect(cmd, desc_addr, 12);
+             }
++         } else {
++            /* The descriptor set is unbound (or its data is unavailable).
++             * Bind the slot as invalid instead of dereferencing a bogus
++             * descriptor address. */
++            struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
++
++            P_IMMD(p, NV9097, BIND_GROUP_CONSTANT_BUFFER(g), {
++               .valid = VALID_FALSE,
++               .shader_slot = c,
++            });
+          }
+       }
+ 
